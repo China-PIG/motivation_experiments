@@ -17,9 +17,9 @@ from typing import List, Tuple
 ROOT = Path(__file__).resolve().parent
 RB = ROOT / "upstream" / "reasoning-bank"
 EXPEL = ROOT / "upstream" / "ExpeL"
-VERSIONS = {
-    RB: "ed80611788292ea739f1effd31f16c53823b8a0d",
-    EXPEL: "e41ec9a24823e7b560c561ab191441b56d9bcefc",
+UPSTREAM = {
+    RB: ("https://github.com/google-research/reasoning-bank.git", "ed80611788292ea739f1effd31f16c53823b8a0d"),
+    EXPEL: ("https://github.com/LeapLabTHU/ExpeL.git", "e41ec9a24823e7b560c561ab191441b56d9bcefc"),
 }
 TASK_GROUPS = ("pick_and_place", "pick_clean_then_place", "pick_heat_then_place",
                "pick_cool_then_place", "look_at_obj", "pick_two_obj")
@@ -143,6 +143,50 @@ def choose_games(games, n, seed):
     return [game for level in range(max(map(len, grouped.values())))
             for _, instances in sorted(grouped.items())
             for game in instances[level:level + 1]][:n]
+
+
+def missing_data(data):
+    missing = []
+    for split in ("train", "valid_unseen"):
+        path = data / "json_2.1.1" / split
+        if not any(game.with_name("traj_data.json").is_file() for game in path.glob("*/*/game.tw-pddl")):
+            missing.append(f"{path} (game.tw-pddl and traj_data.json)")
+    for name in ("alfred.pddl", "alfred.twl2"):
+        path = data / "logic" / name
+        if not path.is_file():
+            missing.append(str(path))
+    return missing
+
+
+def load_environments(data, steps):
+    import yaml
+    from alfworld.agents.environment.alfred_tw_env import AlfredTWEnv
+
+    config = yaml.safe_load((EXPEL / "configs/benchmark/alfworld.yaml").read_text(encoding="utf-8"))
+    for key, part in (("data_path", "train"), ("eval_id_data_path", "valid_seen"),
+                      ("eval_ood_data_path", "valid_unseen")):
+        config["dataset"][key] = str(data / "json_2.1.1" / part)
+    config["logic"] = {"domain": str(data / "logic/alfred.pddl"), "grammar": str(data / "logic/alfred.twl2")}
+    config["general"].update(training_method="dqn", use_cuda=False)
+    config["rl"]["training"]["max_nb_steps_per_episode"] = steps
+    return (AlfredTWEnv(config, train_eval="train"),
+            AlfredTWEnv(config, train_eval="eval_out_of_distribution"))
+
+
+def check_environment(dataset):
+    games = dataset.game_files
+    if not games:
+        raise RuntimeError(f"No executable ALFWorld games in {dataset.train_eval}")
+    dataset.game_files = [sorted(games)[0]]
+    env = dataset.init_env(batch_size=1)
+    try:
+        observations, info = env.reset()
+        if not observations[0] or not info["admissible_commands"][0]:
+            raise RuntimeError(f"ALFWorld returned no observation or actions in {dataset.train_eval}")
+        print(f"{dataset.train_eval}: reset succeeded ({len(games)} games)", flush=True)
+    finally:
+        env.close()
+        dataset.game_files = games
 
 
 def action_from(response, choices):
@@ -322,9 +366,11 @@ def run_expel(pool, ask, ledger, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True, help="ALFWORLD_DATA root containing json_2.1.1")
-    parser.add_argument("--model", required=True, help="Model name served by the OpenAI-compatible endpoint")
-    parser.add_argument("--out", type=Path, required=True, help="New output directory")
+    parser.add_argument("--data", type=Path, default=Path(os.environ.get("ALFWORLD_DATA") or ROOT / "alfworld-data"),
+                        help="ALFWorld data root (defaults to ALFWORLD_DATA or ./alfworld-data)")
+    parser.add_argument("--check-setup", action="store_true", help="Check sources and reset one game per split without a model")
+    parser.add_argument("--model", help="Model name served by the OpenAI-compatible endpoint")
+    parser.add_argument("--out", type=Path, help="New output directory")
     parser.add_argument("--train", type=int, default=24)
     parser.add_argument("--eval", type=int, default=24)
     parser.add_argument("--steps", type=int, default=20)
@@ -332,20 +378,27 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rb-feedback", choices=("environment", "judge"), default="environment")
     args = parser.parse_args()
+    if not args.check_setup and not (args.model and args.out):
+        parser.error("--model and --out are required to run the experiment")
     if min(args.train, args.eval, args.steps) < 1 or args.retries < 0:
         parser.error("--train, --eval and --steps must be positive and --retries cannot be negative")
-    for path, version in VERSIONS.items():
+    for path, (_, version) in UPSTREAM.items():
+        if not (path / ".git").exists():
+            parser.error(f"Missing upstream checkout at {path}. Run bash setup_server.sh first.")
         actual = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
         if actual != version:
             parser.error(f"Unexpected upstream checkout for {path.name}: {actual}. Expected {version}.")
     data = args.data.resolve()
-    for name in ("train", "valid_unseen"):
-        if not (data / "json_2.1.1" / name).is_dir():
-            parser.error(f"ALFWorld split missing: {data / 'json_2.1.1' / name}")
-
-    import yaml
-    from alfworld.agents.environment.alfred_tw_env import AlfredTWEnv
+    missing = missing_data(data)
+    if missing:
+        parser.error(f"Missing ALFWorld data: {', '.join(missing)}. Run bash setup_server.sh first.")
     from openai import OpenAI
+
+    train_env, eval_env = load_environments(data, args.steps)
+    if args.check_setup:
+        check_environment(train_env)
+        check_environment(eval_env)
+        return
 
     client = OpenAI(base_url=os.environ.get("OPENAI_BASE_URL"), timeout=120, max_retries=2)
 
@@ -359,15 +412,6 @@ def main():
             raise RuntimeError("The model returned empty content. Check endpoint and thinking-mode settings.")
         return text.strip()
 
-    config = yaml.safe_load((EXPEL / "configs/benchmark/alfworld.yaml").read_text(encoding="utf-8"))
-    for key, part in (("data_path", "train"), ("eval_id_data_path", "valid_seen"),
-                      ("eval_ood_data_path", "valid_unseen")):
-        config["dataset"][key] = str(data / "json_2.1.1" / part)
-    config["logic"] = {"domain": str(data / "logic/alfred.pddl"), "grammar": str(data / "logic/alfred.twl2")}
-    config["general"].update(training_method="dqn", use_cuda=False)
-    config["rl"]["training"]["max_nb_steps_per_episode"] = args.steps
-    train_env = AlfredTWEnv(config, train_eval="train")
-    eval_env = AlfredTWEnv(config, train_eval="eval_out_of_distribution")
     train = choose_games(train_env.game_files, args.train, args.seed)
     evaluation = choose_games(eval_env.game_files, args.eval, args.seed)
     if len(train) != args.train or len(evaluation) != args.eval:
@@ -378,7 +422,7 @@ def main():
     random.seed(args.seed)
     write_json(args.out / "manifest.json", {
         "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-        "upstream": {path.name: version for path, version in VERSIONS.items()},
+        "upstream": {path.name: version for path, (_, version) in UPSTREAM.items()},
         "train_games": [str(game.relative_to(data)) for game in train],
         "eval_games": [str(game.relative_to(data)) for game in evaluation],
     })

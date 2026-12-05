@@ -4,24 +4,17 @@
 
 ## 安装和准备数据
 
-把 `run_alfworld.py` 放到 Linux 服务器的一个新目录，然后在该目录执行。建议使用 Python 3.11。TextWorld 若需源码构建，要有 C 编译器和 `make`。
+在 Linux 服务器克隆仓库并运行初始化脚本。建议使用 Python 3.11。初始化需要访问 GitHub、PyPI 和 ALFWorld 的数据下载站点。若 TextWorld 从源码构建，系统上需要编译工具和 libffi 开发库。 [TextWorld 安装说明](https://pypi.org/project/textworld/1.8.0/)
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install 'alfworld==0.4.2' 'textworld[pddl]==1.8.0' openai pyyaml requests termcolor
-
-mkdir -p upstream
-git clone https://github.com/google-research/reasoning-bank.git upstream/reasoning-bank
-git -C upstream/reasoning-bank checkout ed80611788292ea739f1effd31f16c53823b8a0d
-git clone https://github.com/LeapLabTHU/ExpeL.git upstream/ExpeL
-git -C upstream/ExpeL checkout e41ec9a24823e7b560c561ab191441b56d9bcefc
-
-export ALFWORLD_DATA="$PWD/alfworld-data"
-alfworld-download --data-dir "$ALFWORLD_DATA"
+git clone https://github.com/China-PIG/motivation_experiments.git
+cd motivation_experiments
+bash setup_server.sh
 ```
 
-如果服务器已有数据，把 `ALFWORLD_DATA` 指向包含 `json_2.1.1/train` 和 `json_2.1.1/valid_unseen` 的目录即可。
+脚本会创建 `.venv`，拉取 `run_alfworld.py` 锁定版本的 ReasoningBank 和 ExpeL，并把 ALFWorld 数据下载到 `./alfworld-data`。末尾会从训练集和评测集各加载一个游戏并检查初始观察与动作列表。两行 `reset succeeded` 表示文本环境能启动。这一步无需启动模型服务。 [ALFWorld 数据下载说明](https://github.com/alfworld/alfworld#installation)
+
+如果服务器已有 ALFWorld 数据，先 `export ALFWORLD_DATA=/path/to/alfworld-data` 再运行初始化，脚本会检查并复用该目录。目录须包含 `json_2.1.1/train`、`json_2.1.1/valid_unseen` 和 `logic`。如需指定 Python，可用 `PYTHON=/path/to/python bash setup_server.sh` 创建虚拟环境。
 
 ## 运行
 
@@ -37,8 +30,8 @@ if [ -z "${OPENAI_API_KEY:-}" ]; then
     printf '\n'
 fi
 
-python -u run_alfworld.py \
-    --data "$ALFWORLD_DATA" --model "$MEMORY_MODEL" --out runs/alfworld-seed42 \
+.venv/bin/python -u run_alfworld.py \
+    --model "$MEMORY_MODEL" --out runs/alfworld-seed42 \
     --train 24 --eval 24 --steps 20 --retries 2 --seed 42 \
     --rb-feedback environment
 ```
