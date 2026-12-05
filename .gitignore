@@ -1,0 +1,7 @@
+/.venv/
+/upstream/
+/alfworld-data/
+/runs/
+__pycache__/
+*.py[cod]
+.env

@@ -1,0 +1,430 @@
+"""Run ReasoningBank and ExpeL memory modules on a shared ALFWorld protocol."""
+
+import argparse
+import ast
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import json
+from math import sqrt
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+from typing import List, Tuple
+
+
+ROOT = Path(__file__).resolve().parent
+RB = ROOT / "upstream" / "reasoning-bank"
+EXPEL = ROOT / "upstream" / "ExpeL"
+VERSIONS = {
+    RB: "ed80611788292ea739f1effd31f16c53823b8a0d",
+    EXPEL: "e41ec9a24823e7b560c561ab191441b56d9bcefc",
+}
+TASK_GROUPS = ("pick_and_place", "pick_clean_then_place", "pick_heat_then_place",
+               "pick_cool_then_place", "look_at_obj", "pick_two_obj")
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def upstream(path, names):
+    """Load selected upstream definitions without starting its CLI or API clients."""
+    source = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    nodes = {}
+    for node in source.body:
+        if isinstance(node, ast.FunctionDef):
+            nodes[node.name] = node
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            nodes[node.targets[0].id] = node
+    module = ast.Module(body=[nodes[name] for name in names], type_ignores=[])
+    namespace = {"re": re, "List": List, "Tuple": Tuple}
+    exec(compile(module, str(path), "exec"), namespace)
+    return namespace
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def append_json(path, data):
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, ensure_ascii=False) + "\n")
+
+
+class Ledger:
+    def __init__(self, out):
+        self.out = out
+        self.items = {}
+        self.events = Counter()
+
+    def log(self, kind, memory_id, category, update, sources, at=None, **values):
+        timestamp = at or utc_now()
+        path = self.out / "memory_events.jsonl"
+        append_json(path, {
+            "event_index": sum(self.events.values()) + 1,
+            "event": kind, "time_utc": timestamp, "memory_id": memory_id,
+            "category": category, "update_index": update, "source_trials": sources,
+            **values,
+        })
+        self.events[kind] += 1
+        if kind == "create":
+            self.items[memory_id] = {"category": category, "created_at": timestamp,
+                                     "modified_at": []}
+        elif kind == "modify":
+            self.items[memory_id]["modified_at"].append(timestamp)
+        else:
+            self.items[memory_id]["deleted_at"] = timestamp
+
+
+class RuleList(list):
+    """Observe ExpeL's list mutations before its native filter and sort."""
+
+    def __init__(self, active, next_id):
+        super().__init__(value for _, value in active)
+        self.ids = [memory_id for memory_id, _ in active]
+        self.next_id = next_id
+        self.changes = []
+
+    def __setitem__(self, index, value):
+        before = self[index]
+        super().__setitem__(index, value)
+        if value != before:
+            self.changes.append(("modify", self.ids[index], {"before": before, "after": value, "at": utc_now()}))
+
+    def append(self, value):
+        memory_id = f"rule-{self.next_id:05}"
+        self.next_id += 1
+        super().append(value)
+        self.ids.append(memory_id)
+        self.changes.append(("create", memory_id, {"after": value, "at": utc_now()}))
+
+    def finish(self, survivors):
+        survivor_objects = {id(value) for value in survivors}
+        ids_by_object = {}
+        for memory_id, value in zip(self.ids, self):
+            if id(value) in survivor_objects:
+                ids_by_object[id(value)] = memory_id
+            else:
+                self.changes.append(("delete", memory_id, {"before": value, "at": utc_now()}))
+        return [(ids_by_object[id(value)], value) for value in survivors]
+
+
+def rank(query, entries, limit):
+    query_counts = Counter(re.findall(r"\w+", query.lower()))
+
+    def cosine(entry):
+        counts = Counter(re.findall(r"\w+", entry["task"].lower()))
+        dot = sum(query_counts[word] * count for word, count in counts.items())
+        return dot / sqrt(max(1, sum(x * x for x in counts.values())))
+
+    return sorted(entries, key=cosine, reverse=True)[:limit]
+
+
+def task_group(game):
+    task = game.parent.parent.name
+    return next(group for group in TASK_GROUPS if task.startswith(group))
+
+
+def trial_id(split, game, attempt):
+    return f"{split}/{game.parent.parent.name}/{game.parent.name}/attempt-{attempt}"
+
+
+def choose_games(games, n, seed):
+    grouped = defaultdict(list)
+    for game in sorted(map(Path, games)):
+        grouped[task_group(game)].append(game)
+    if not grouped:
+        raise ValueError("ALFWorld did not find any solvable games in the selected split")
+    rng = random.Random(seed)
+    for instances in grouped.values():
+        rng.shuffle(instances)
+    return [game for level in range(max(map(len, grouped.values())))
+            for _, instances in sorted(grouped.items())
+            for game in instances[level:level + 1]][:n]
+
+
+def action_from(response, choices):
+    line = response.strip().splitlines()[0] if response.strip() else ""
+    line = re.sub(r"^(?:action\s*:\s*|>\s*)", "", line, flags=re.I).strip()
+    if line.isdecimal() and 1 <= int(line) <= len(choices):
+        return choices[int(line) - 1]
+    return line.lower()
+
+
+def play(dataset, game, split, attempt, ask, max_steps, static_examples,
+         memory=lambda goal: [], retry_note=""):
+    dataset.game_files = [str(game)]
+    env = dataset.init_env(batch_size=1)
+    try:
+        observations, info = env.reset()
+        initial = observations[0].strip()
+        task = initial.rsplit("Your task is to:", 1)[-1].strip()
+        memory_blocks = memory(task)
+        demo_texts = [item["text"] for item in memory_blocks if item["category"] == "example"]
+        examples = "\n\n".join(demo_texts or static_examples[task_group(game)])
+        advice = "\n\n".join(item["text"] for item in memory_blocks if item["category"] != "example")
+        context = ["Solve the ALFWorld household task. Choose one admissible action per turn. "
+                   "Reply with its number or exact command, on one line.", f"Examples:\n{examples}"]
+        if advice:
+            context.append(f"Prior experience:\n{advice}")
+        if retry_note:
+            context.append(f"Reflection from the previous attempt at this task:\n{retry_note}")
+        context.append(initial)
+        steps = []
+        success = False
+        for step in range(max_steps):
+            choices = sorted(set(info["admissible_commands"][0]))
+            menu = "\n".join(f"{i}. {action}" for i, action in enumerate(choices, 1))
+            response = ask("\n\n".join(context + [f"Step {step + 1}. Admissible actions:\n{menu}"]), max_tokens=48)
+            action = action_from(response, choices)
+            if action in choices:
+                observations, _, done, info = env.step([action])
+                observation = observations[0].strip()
+                success = bool(info["won"][0])
+            else:
+                done = [False]
+                observation = "Invalid action. Choose one of the admissible actions."
+            steps.append({"action": action, "observation": observation})
+            context.append(f"> {action}\n{observation}")
+            if success or done[0]:
+                break
+        return {
+            "trial_id": trial_id(split, game, attempt), "group": task_group(game),
+            "task": task, "initial_observation": initial, "steps": steps, "success": success,
+            "memory_ids": [item["id"] for item in memory_blocks], "memory_blocks": memory_blocks,
+        }
+    finally:
+        env.close()
+
+
+def transcript(trial):
+    return "\n".join([trial["initial_observation"], *(
+        f"> {step['action']}\n{step['observation']}" for step in trial["steps"]),
+        "STATUS: SUCCESS" if trial["success"] else "STATUS: FAIL"])
+
+
+def run_reasoningbank(pool, ask, ledger, feedback):
+    prompts = upstream(RB / "WebArena/prompts/memory_instruction.py", ("SUCCESSFUL_SI", "FAILED_SI"))
+    experiences = []
+    for update, trial in enumerate((trial for attempts in pool for trial in attempts), 1):
+        text = transcript(trial)
+        correct = trial["success"]
+        if feedback == "judge":
+            label = ask(f"Did the agent complete the ALFWorld task? Reply SUCCESS or FAILURE only.\n\n"
+                        f"{text.rsplit('STATUS:', 1)[0]}", max_tokens=20).strip().upper().strip(".")
+            if label not in {"SUCCESS", "FAILURE"}:
+                raise ValueError(f"Unparseable ReasoningBank judge output: {label!r}")
+            correct = label == "SUCCESS"
+        system = prompts["SUCCESSFUL_SI" if correct else "FAILED_SI"].replace(
+            "web navigation", "ALFWorld household task execution").replace("product names", "object instance numbers")
+        if feedback == "judge":
+            text = text.rsplit("STATUS:", 1)[0]
+        raw = ask(f"**Query:** {trial['task']}\n\n**Trajectory:**\n{text}",
+                  system=system, max_tokens=600, temperature=1.0)
+        # Keep the native WebArena implementation's blank-line split and append semantics.
+        items = []
+        for snippet in raw.split("\n\n"):
+            if not snippet.strip():
+                continue
+            item = {"id": f"item-{update:05}-{len(items) + 1:02}", "category": "reasoning_item",
+                    "text": snippet.strip()}
+            items.append(item)
+            ledger.log("create", item["id"], item["category"], update,
+                       [trial["trial_id"]], after=item["text"])
+        experiences.append({"task": trial["task"], "items": items})
+        print(f"ReasoningBank update {update} | {len(items)} entries", flush=True)
+
+    def retrieve(goal, group):
+        matched = rank(goal, experiences, 1)
+        return matched[0]["items"] if matched else []
+
+    return retrieve
+
+
+def run_expel(pool, ask, ledger, seed):
+    native = upstream(EXPEL / "agent/expel.py", ("parse_rules", "retrieve_rule_index",
+                                                  "is_existing_rule", "update_rules"))
+    # The two critique templates are concatenations of upstream constants.
+    templates = upstream(EXPEL / "prompts/templates/human.py", (
+        "FORMAT_RULES_OPERATION_TEMPLATE", "CRITIQUE_SUMMARY_SUFFIX",
+        "human_critique_existing_rules_all_success_template", "human_critique_existing_rules_template"))
+    prompts = upstream(EXPEL / "prompts/alfworld.py", (
+        "SYSTEM_CRITIQUE_EXISTING_RULES_INSTRUCTION", "SYSTEM_CRITIQUE_ALL_SUCCESS_EXISTING_RULES_INSTRUCTION"))
+    active = []
+    next_id = 1
+    update = 0
+    examples = []
+
+    def critique(successes, failure=None):
+        nonlocal active, next_id, update
+        update += 1
+        compare = failure is not None
+        key = "human_critique_existing_rules_template" if compare else "human_critique_existing_rules_all_success_template"
+        mode = "EXISTING_RULES" if compare else "ALL_SUCCESS_EXISTING_RULES"
+        rules = "\n".join(f"{i}. {value[0]}" for i, (_, value) in enumerate(active, 1)) or "1. "
+        source_ids = [trial["trial_id"] for trial in successes]
+        if compare:
+            source_ids.append(failure["trial_id"])
+        prompt = templates[key].format(instruction="", existing_rules=rules, task=successes[0]["task"],
+                                       success_history="\n\n".join(map(transcript, successes)),
+                                       fail_history=transcript(failure) if compare else "")
+        prompt += templates["CRITIQUE_SUMMARY_SUFFIX"]["full" if len(active) >= 20 else "not_full"]
+        raw = ask(prompt, max_tokens=600, system=("You are an advanced reasoning agent that can add, edit or remove "
+                  "rules based on critiques of past trajectories. "
+                  + prompts[f"SYSTEM_CRITIQUE_{mode}_INSTRUCTION"]))
+        operations = native["parse_rules"](raw)
+        append_json(ledger.out / "rule_updates.jsonl", {"update_index": update, "source_trials": source_ids,
+                                                       "proposals": operations, "output": raw})
+        tracked = RuleList(active, next_id)
+        survivors = native["update_rules"](tracked, operations, list_full=len(active) >= 25)
+        active = tracked.finish(survivors)
+        next_id = tracked.next_id
+        for kind, memory_id, values in tracked.changes:
+            ledger.log(kind, memory_id, "insight_rule", update, source_ids, **values)
+        print(f"ExpeL update {update} | {len(active)} rules | {len(tracked.changes)} changes", flush=True)
+
+    for attempts in pool:
+        success = next((trial for trial in attempts if trial["success"]), None)
+        if success is None:
+            continue
+        example = {"id": f"example-{len(examples) + 1:05}", "category": "example",
+                   "group": success["group"], "task": success["task"], "text": transcript(success),
+                   "source": success}
+        examples.append(example)
+        # The demonstration store is populated during collection, before rule extraction.
+        ledger.log("create", example["id"], "example", 0, [success["trial_id"]],
+                   after=example["text"], time_basis="materialized_from_shared_pool")
+    if not examples:
+        raise RuntimeError("ExpeL has no successful source trajectory. Inspect the shared training trials.")
+    for attempts in pool:
+        success = next((trial for trial in attempts if trial["success"]), None)
+        if success is not None:
+            for failure in attempts:
+                if not failure["success"]:
+                    critique([success], failure)
+    order = [entry["source"] for entry in examples]
+    random.Random(seed).shuffle(order)
+    for start in range(0, len(order), 8):
+        critique(order[start:start + 8])
+
+    def retrieve(goal, group):
+        rules = [{"id": memory_id, "category": "insight_rule", "text": f"{i}. {value[0]}"}
+                 for i, (memory_id, value) in enumerate(active, 1)]
+        eligible = [item for item in examples if item["group"] == group and item["task"] != goal]
+        demos = [{"id": item["id"], "category": item["category"], "text": item["text"]}
+                 for item in rank(goal, eligible, 2)]
+        return rules + demos
+
+    return retrieve
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, required=True, help="ALFWORLD_DATA root containing json_2.1.1")
+    parser.add_argument("--model", required=True, help="Model name served by the OpenAI-compatible endpoint")
+    parser.add_argument("--out", type=Path, required=True, help="New output directory")
+    parser.add_argument("--train", type=int, default=24)
+    parser.add_argument("--eval", type=int, default=24)
+    parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--retries", type=int, default=2, help="Extra attempts after the first training failure")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--rb-feedback", choices=("environment", "judge"), default="environment")
+    args = parser.parse_args()
+    if min(args.train, args.eval, args.steps) < 1 or args.retries < 0:
+        parser.error("--train, --eval and --steps must be positive and --retries cannot be negative")
+    for path, version in VERSIONS.items():
+        actual = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+        if actual != version:
+            parser.error(f"Unexpected upstream checkout for {path.name}: {actual}. Expected {version}.")
+    data = args.data.resolve()
+    for name in ("train", "valid_unseen"):
+        if not (data / "json_2.1.1" / name).is_dir():
+            parser.error(f"ALFWorld split missing: {data / 'json_2.1.1' / name}")
+
+    import yaml
+    from alfworld.agents.environment.alfred_tw_env import AlfredTWEnv
+    from openai import OpenAI
+
+    client = OpenAI(base_url=os.environ.get("OPENAI_BASE_URL"), timeout=120, max_retries=2)
+
+    def ask(prompt, max_tokens=800, system=None, temperature=0):
+        messages = [{"role": "system", "content": system}] if system else []
+        messages.append({"role": "user", "content": prompt})
+        response = client.chat.completions.create(model=args.model, messages=messages,
+                                                  temperature=temperature, max_tokens=max_tokens)
+        text = response.choices[0].message.content
+        if not text or not text.strip():
+            raise RuntimeError("The model returned empty content. Check endpoint and thinking-mode settings.")
+        return text.strip()
+
+    config = yaml.safe_load((EXPEL / "configs/benchmark/alfworld.yaml").read_text(encoding="utf-8"))
+    for key, part in (("data_path", "train"), ("eval_id_data_path", "valid_seen"),
+                      ("eval_ood_data_path", "valid_unseen")):
+        config["dataset"][key] = str(data / "json_2.1.1" / part)
+    config["logic"] = {"domain": str(data / "logic/alfred.pddl"), "grammar": str(data / "logic/alfred.twl2")}
+    config["general"].update(training_method="dqn", use_cuda=False)
+    config["rl"]["training"]["max_nb_steps_per_episode"] = args.steps
+    train_env = AlfredTWEnv(config, train_eval="train")
+    eval_env = AlfredTWEnv(config, train_eval="eval_out_of_distribution")
+    train = choose_games(train_env.game_files, args.train, args.seed)
+    evaluation = choose_games(eval_env.game_files, args.eval, args.seed)
+    if len(train) != args.train or len(evaluation) != args.eval:
+        raise ValueError("Requested more games than the selected ALFWorld splits contain")
+    static_examples = upstream(EXPEL / "prompts/alfworld.py", ("d", "PREFIXES", "FEWSHOTS"))["FEWSHOTS"]
+
+    args.out.mkdir(parents=True, exist_ok=False)
+    random.seed(args.seed)
+    write_json(args.out / "manifest.json", {
+        "settings": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "upstream": {path.name: version for path, version in VERSIONS.items()},
+        "train_games": [str(game.relative_to(data)) for game in train],
+        "eval_games": [str(game.relative_to(data)) for game in evaluation],
+    })
+    pool = []
+    for index, game in enumerate(train, 1):
+        attempts = []
+        reflection = ""
+        for attempt in range(1, args.retries + 2):
+            trial = play(train_env, game, "train", attempt, ask, args.steps, static_examples, retry_note=reflection)
+            trial["task_index"] = index
+            attempts.append(trial)
+            append_json(args.out / "train_trials.jsonl", trial)
+            if trial["success"]:
+                break
+            if attempt <= args.retries:
+                reflection = ask("Identify what went wrong and suggest a different, concise plan for a retry.\n\n"
+                                 + transcript(trial), max_tokens=160)
+        pool.append(attempts)
+        print(f"Training task {index}/{len(train)} | {len(attempts)} attempts | success={trial['success']}", flush=True)
+
+    summary = {"training_tasks": len(train), "training_successes": sum(a[-1]["success"] for a in pool),
+               "systems": {}}
+    write_json(args.out / "summary.json", summary)
+    for name in ("reasoningbank", "expel"):
+        folder = args.out / name
+        folder.mkdir()
+        ledger = Ledger(folder)
+        (folder / "memory_events.jsonl").touch()
+        if name == "reasoningbank":
+            retrieve = run_reasoningbank(pool, ask, ledger, args.rb_feedback)
+        else:
+            retrieve = run_expel(pool, ask, ledger, args.seed)
+        write_json(folder / "memory_lifecycles.json", ledger.items)
+        wins = 0
+        for index, game in enumerate(evaluation, 1):
+            trial = play(eval_env, game, "valid_unseen", 1, ask, args.steps, static_examples,
+                         lambda goal: retrieve(goal, task_group(game)))
+            trial["task_index"] = index
+            append_json(folder / "eval_trials.jsonl", trial)
+            wins += trial["success"]
+            print(f"{name} evaluation {index}/{len(evaluation)} | wins={wins}", flush=True)
+        summary["systems"][name] = {"wins": wins, "tasks": len(evaluation),
+                                     "success_rate": wins / len(evaluation),
+                                     "memory_events": dict(ledger.events)}
+        write_json(args.out / "summary.json", summary)
+
+
+if __name__ == "__main__":
+    main()
