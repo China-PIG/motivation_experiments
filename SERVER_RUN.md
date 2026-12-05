@@ -38,6 +38,16 @@ fi
 
 在同一服务器再次运行时，请指定新的 `--out`。`--rb-feedback judge` 可改用模型判断轨迹成败。默认两套系统以相同的环境反馈建立记忆。
 
+### 使用本机 Qwen/vLLM
+
+如果模型已用 `qwen-task` 注册在同一容器的 `127.0.0.1:8000`，并且端点无需密钥，可直接运行下列命令。`local` 是客户端需要的占位值。`--disable-thinking` 会为每次请求发送 `chat_template_kwargs.enable_thinking=false`。 [vLLM 参数说明](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
+
+```bash
+OPENAI_BASE_URL=http://127.0.0.1:8000/v1 OPENAI_API_KEY=local \
+    .venv/bin/python -u run_alfworld.py \
+    --model qwen-task --disable-thinking --out runs/qwen-task-seed42
+```
+
 ## 输出
 
 | 文件 | 内容 |

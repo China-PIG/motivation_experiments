@@ -370,6 +370,7 @@ def main():
                         help="ALFWorld data root (defaults to ALFWORLD_DATA or ./alfworld-data)")
     parser.add_argument("--check-setup", action="store_true", help="Check sources and reset one game per split without a model")
     parser.add_argument("--model", help="Model name served by the OpenAI-compatible endpoint")
+    parser.add_argument("--disable-thinking", action="store_true", help="Send enable_thinking=false to Qwen/vLLM")
     parser.add_argument("--out", type=Path, help="New output directory")
     parser.add_argument("--train", type=int, default=24)
     parser.add_argument("--eval", type=int, default=24)
@@ -401,12 +402,16 @@ def main():
         return
 
     client = OpenAI(base_url=os.environ.get("OPENAI_BASE_URL"), timeout=120, max_retries=2)
+    request_options = {}
+    if args.disable_thinking:
+        request_options["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
 
     def ask(prompt, max_tokens=800, system=None, temperature=0):
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
         response = client.chat.completions.create(model=args.model, messages=messages,
-                                                  temperature=temperature, max_tokens=max_tokens)
+                                                  temperature=temperature, max_tokens=max_tokens,
+                                                  **request_options)
         text = response.choices[0].message.content
         if not text or not text.strip():
             raise RuntimeError("The model returned empty content. Check endpoint and thinking-mode settings.")
