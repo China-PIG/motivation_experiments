@@ -116,7 +116,7 @@ class TestTargetedSampling(unittest.TestCase):
         run = self.root / "run"
         datasets = SimpleNamespace(game_files=self.train), SimpleNamespace(game_files=self.unseen)
         with patch.dict(os.environ, {}, clear=True), patch(
-                "run_motivation.load_task_environment", return_value=datasets), patch(
+                "motivation.protocol.load_task_environment", return_value=datasets), patch(
                 "run_motivation.settings", side_effect=AssertionError("API lookup during planning")):
             code = main(["--plan-only", "--config", str(TARGETED_CONFIG), "--data", str(self.root), "--out", str(run)])
         self.assertEqual(code, 0)

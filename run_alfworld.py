@@ -158,7 +158,7 @@ def missing_data(data):
     return missing
 
 
-def load_environments(data, steps):
+def load_environments(data, steps, game_files=None):
     import yaml
     from alfworld.agents.environment.alfred_tw_env import AlfredTWEnv
 
@@ -169,8 +169,18 @@ def load_environments(data, steps):
     config["logic"] = {"domain": str(data / "logic/alfred.pddl"), "grammar": str(data / "logic/alfred.twl2")}
     config["general"].update(training_method="dqn", use_cuda=False)
     config["rl"]["training"]["max_nb_steps_per_episode"] = steps
-    return (AlfredTWEnv(config, train_eval="train"),
-            AlfredTWEnv(config, train_eval="eval_out_of_distribution"))
+    if game_files is None:
+        return (AlfredTWEnv(config, train_eval="train"),
+                AlfredTWEnv(config, train_eval="eval_out_of_distribution"))
+
+    class ListedAlfredTWEnv(AlfredTWEnv):
+        def collect_game_files(self):
+            split = "train" if self.train_eval == "train" else "valid_unseen"
+            self.game_files = list(game_files[split])
+            self.num_games = len(self.game_files)
+
+    return (ListedAlfredTWEnv(config, train_eval="train"),
+            ListedAlfredTWEnv(config, train_eval="eval_out_of_distribution"))
 
 
 def check_environment(dataset):

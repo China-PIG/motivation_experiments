@@ -7,11 +7,11 @@ from statistics import mean
 
 from run_alfworld import TASK_GROUPS, choose_games, task_group
 
+from .dataset import SPLITS, verify_panel
 from .storage import digest, file_digest, read, save, seeded
 
 
 FOCUS = ("pick_clean_then_place", "pick_heat_then_place", "pick_cool_then_place")
-SPLITS = {"bootstrap": "train", "stream": "train", "heldout": "valid_unseen"}
 TARGETED_RANK = (
     "combined_goal_similarity", "same_type_similarity", "novel_floor_plan_for_goal",
     "novel_floor_plan_for_type", "novel_state_for_goal", "training_types_with_exact_object", "seeded_tie_break",
@@ -303,28 +303,50 @@ def task_plan(data, train, unseen, cfg):
     return plan
 
 
+def save_task_plan(root, data, cfg, plan):
+    save(root / "task_plan.json", plan)
+    save(root / "task_plan_lock.json", {"plan_sha256": digest(plan), "config_sha256": digest(cfg),
+                                      "dataset_root_at_creation": str(data)})
+
+
+def load_locked_task_plan(root, data, cfg, source=None):
+    """Use the run's frozen plan or import one explicitly before sampling."""
+    path = root / "task_plan.json"
+    lock = read(root / "task_plan_lock.json")
+    plan = read(path)
+    if lock is not None:
+        if lock["plan_sha256"] != digest(plan) or lock["config_sha256"] != digest(cfg):
+            raise ValueError("Frozen task plan or its configuration has changed")
+        return plan, verify_panel(data, plan)
+    if source is None:
+        return None
+
+    imported = read(source)
+    if not isinstance(imported, dict):
+        raise ValueError(f"Could not read an ALFWorld task plan from {source}")
+    sampling = imported.get("sampling")
+    requested = {stage: cfg[f"{stage}_tasks"] for stage in SPLITS}
+    if (not isinstance(sampling, dict) or imported.get("seed") != cfg["seed"]
+            or sampling.get("mode") != cfg.get("sampling", "uniform")
+            or imported.get("requested") != requested):
+        raise ValueError("Imported task plan does not match the config's seed, sampling mode or task counts")
+    if plan is not None and plan != imported:
+        raise ValueError("Existing task plan differs from the imported task plan")
+    games = verify_panel(data, imported)
+    if any(len(imported[stage]) > requested[stage] for stage in SPLITS):
+        raise ValueError("Imported task plan exceeds the configured task counts")
+    save_task_plan(root, data, cfg, imported)
+    return imported, games
+
+
 def freeze_task_plan(root, data, train, unseen, cfg):
-    """Load the frozen order on resume and recheck only the selected source files."""
-    plan_path = root / "task_plan.json"
-    lock_path = root / "task_plan_lock.json"
-    plan, lock = read(plan_path), read(lock_path)
-    if lock is None:
-        planned = task_plan(data, train, unseen, cfg)
-        if plan is not None and plan != planned:
-            raise ValueError("Existing task plan does not match deterministic sampling for this config and dataset")
-        save(plan_path, planned)
-        save(lock_path, {"plan_sha256": digest(planned), "config_sha256": digest(cfg),
-                         "dataset_root_at_creation": str(data)})
-        return planned
-    if lock["plan_sha256"] != digest(plan) or lock["config_sha256"] != digest(cfg):
-        raise ValueError("Frozen task plan or its configuration has changed")
-    game_files = {"train": {Path(path).resolve() for path in train},
-                  "valid_unseen": {Path(path).resolve() for path in unseen}}
-    for stage, split in SPLITS.items():
-        for task in plan[stage]:
-            path = (data / task["path"]).resolve()
-            if (task["split"] != split or path not in game_files[split]
-                    or task["game_sha256"] != file_digest(path)
-                    or task["trajectory_metadata_sha256"] != file_digest(path.with_name("traj_data.json"))):
-                raise ValueError(f"Frozen task is missing or has changed: {task['path']}")
-    return plan
+    """Create a plan from dataset pools when there is no frozen selection."""
+    existing = load_locked_task_plan(root, data, cfg)
+    if existing is not None:
+        return existing[0]
+    plan = read(root / "task_plan.json")
+    planned = task_plan(data, train, unseen, cfg)
+    if plan is not None and plan != planned:
+        raise ValueError("Existing task plan does not match deterministic sampling for this config and dataset")
+    save_task_plan(root, data, cfg, planned)
+    return planned

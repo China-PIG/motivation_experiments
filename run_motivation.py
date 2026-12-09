@@ -8,9 +8,8 @@ from pathlib import Path
 import signal
 
 from motivation.api import ROLES, settings
-from motivation.protocol import Experiment, SYSTEMS, load_task_environment
+from motivation.protocol import Experiment, SYSTEMS, prepare_run_data
 from motivation.report import generate
-from motivation.sampling import freeze_task_plan
 from motivation.storage import Budget, BudgetStop, read, save
 from run_alfworld import ROOT, utc_now
 
@@ -76,6 +75,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--data", type=Path)
+    parser.add_argument("--task-plan", type=Path, help="Import a frozen plan without scanning for games")
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument("--out", type=Path, help="New experiment directory")
     destination.add_argument("--resume", type=Path, help="Continue an existing experiment")
@@ -84,8 +84,8 @@ def main(argv=None):
     preparation.add_argument("--preflight-only", action="store_true", help="Check ALFWorld and live model responses, then stop")
     preparation.add_argument("--plan-only", action="store_true", help="Freeze an offline task plan without making API calls")
     args = parser.parse_args(argv)
-    if args.resume and args.config:
-        parser.error("--resume loads the saved configuration")
+    if args.resume and (args.config or args.task_plan):
+        parser.error("--resume loads the saved configuration and task plan")
     if args.resume and args.plan_only:
         parser.error("--plan-only requires a new --out directory")
     root = (args.resume or args.out).resolve()
@@ -124,15 +124,14 @@ def main(argv=None):
             save(root / "config.json", config)
         if args.plan_only:
             try:
-                train, unseen = load_task_environment(data, config)
-                plan = freeze_task_plan(root, data, train.game_files, unseen.game_files, config)
+                plan, _, _ = prepare_run_data(root, data, config, args.task_plan)
             except (ImportError, OSError, ValueError) as exc:
                 parser.error(str(exc))
             counts = ", ".join(f"{stage}={len(plan[stage])}" for stage in ("bootstrap", "stream", "heldout"))
             print(f"Frozen {config['sampling']} plan ({counts}): {root / 'task_plan.json'}")
             return 0
         budget = Budget(root, hours)
-        experiment = Experiment(root, config, data, budget, connection)
+        experiment = Experiment(root, config, data, budget, connection, args.task_plan)
         status, message, exit_code = "partial", None, 0
 
         def stop(signum, frame):

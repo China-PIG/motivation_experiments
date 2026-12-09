@@ -16,9 +16,10 @@ from run_alfworld import (EXPEL, RB, ROOT, UPSTREAM, action_from, action_prompt,
                           transcript, upstream, utc_now)
 
 from .api import MaaS, RejectedSeed
+from .dataset import require_logic
 from .memory import empty_bank, learn, lifecycle, retrieve, screen, version_key, without_bank, without_blocks
 from .replay import candidate_key, match_random, replay_plan, summarize_replay
-from .sampling import freeze_task_plan, task_plan as task_plan
+from .sampling import freeze_task_plan, load_locked_task_plan, task_plan as task_plan
 from .storage import checkpoints, digest, file_digest, read, save, seeded
 
 
@@ -55,11 +56,25 @@ class EpisodeDataset:
             return LockedEnvironment(self.dataset.init_env(batch_size))
 
 
-def load_task_environment(data, cfg):
+def load_task_environment(data, cfg, game_files=None):
+    if game_files is not None:
+        require_logic(data)
+        return load_environments(data, cfg["max_steps"], game_files=game_files)
     missing = missing_data(data)
     if missing:
         raise ValueError("Missing ALFWorld data. Run bash setup_server.sh: " + ", ".join(missing))
     return load_environments(data, cfg["max_steps"])
+
+
+def prepare_run_data(root, data, cfg, task_plan_path=None):
+    frozen = load_locked_task_plan(root, data, cfg, task_plan_path)
+    if frozen is not None:
+        plan, game_files = frozen
+        train, unseen = load_task_environment(data, cfg, game_files)
+    else:
+        train, unseen = load_task_environment(data, cfg)
+        plan = freeze_task_plan(root, data, train.game_files, unseen.game_files, cfg)
+    return plan, train, unseen
 
 
 def first_state(dataset, path):
@@ -80,8 +95,9 @@ def git_commit(path):
 
 
 class Experiment:
-    def __init__(self, root, cfg, data, budget, connection):
+    def __init__(self, root, cfg, data, budget, connection, task_plan_path=None):
         self.root, self.cfg, self.data, self.budget = root, cfg, data, budget
+        self.task_plan_path = task_plan_path
         self.api = MaaS(root, connection, cfg["api"], budget)
         self.host_hash = digest(connection[0])
 
@@ -91,8 +107,8 @@ class Experiment:
             if not (path / ".git").exists() or git_commit(path) != expected:
                 raise ValueError(f"Expected {path.name} at {expected}. Run bash setup_server.sh")
             upstream_commits[path.name] = {"url": url, "commit": expected}
-        self.train, self.unseen = load_task_environment(self.data, self.cfg)
-        self.plan = freeze_task_plan(self.root, self.data, self.train.game_files, self.unseen.game_files, self.cfg)
+        self.plan, self.train, self.unseen = prepare_run_data(
+            self.root, self.data, self.cfg, self.task_plan_path)
         self.sources = {"reasoningbank": reasoningbank_prompts(), "expel": expel_sources()}
         self.shots = upstream(EXPEL / "prompts/alfworld.py", ("d", "PREFIXES", "FEWSHOTS"))["FEWSHOTS"]
         files = [ROOT / "run_alfworld.py", ROOT / "run_motivation.py", *sorted((ROOT / "motivation").glob("*.py")),

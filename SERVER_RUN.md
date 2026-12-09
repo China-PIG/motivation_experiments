@@ -2,16 +2,77 @@
 
 本实验在同一批 ALFWorld 任务上比较 ReasoningBank 和 ExpeL。它检验自然产生的经验是否会在原生学习中持续存留，并反复对后续任务产生负面影响。实验以环境的 `won` 为唯一成功判据。最终报告保留负向和不确定结果。
 
-## 安装
+## 安装 54 个冻结任务的最小数据集
 
-在包含本实现的 checkout 中运行。推荐 x86-64 Linux 和 Python 3.11。源码构建 TextWorld 时可能需要 C/C++ 编译工具、CMake 和 libffi 开发库。
+定向先导实验使用仓库的 [种子 42 冻结清单](plans/alfworld-targeted-seed42.json)。服务器只需要 54 份 `game.tw-pddl`、54 份 `traj_data.json` 以及 `logic/alfred.pddl`、`logic/alfred.twl2`。文本游戏已内嵌 PDDL 问题、领域和语法，无需另传原始 PDDL 状态、MaskRCNN 权重或视觉资源。推荐 x86-64 Linux 和 Python 3.11。源码构建 TextWorld 时可能需要 C/C++ 编译工具、CMake 和 libffi 开发库。 [ALFWorld 安装说明](https://github.com/alfworld/alfworld#installation) · [TextWorld 安装说明](https://pypi.org/project/textworld/1.8.0/)
+
+### 在本地准备并上传
+
+在包含本实现的本地 checkout 中执行。已有完整的官方数据目录时，可以直接提取，保留文件原始字节。
 
 ```bash
-cd motivation_experiments
-bash setup_server.sh
+python3 prepare_alfworld.py extract \
+    --from-data /path/to/alfworld-data --out runs/alfworld-data-minimal
 ```
 
-脚本创建 `.venv`，检出固定版本的 ReasoningBank 和 ExpeL，并安装 ALFWorld、TextWorld 和绘图依赖。如果服务器已有数据，先设置 `ALFWORLD_DATA`。目录应包含 `json_2.1.1/train`、`json_2.1.1/valid_unseen` 和 `logic`。默认下载到仓库的 `alfworld-data`。安装末尾从训练集和测试集各执行一次无模型 reset。可通过 `PYTHON=/path/to/python3.11 bash setup_server.sh` 指定解释器。[ALFWorld 安装说明](https://github.com/alfworld/alfworld#installation) · [TextWorld 安装说明](https://pypi.org/project/textworld/1.8.0/)
+也可以在本地下载两份官方文本 ZIP，直接从压缩包提取指定成员，无需先解压整包。以下命令只需要 Python 3.9+ 和 curl。 [文本游戏发布页](https://github.com/alfworld/alfworld/releases/tag/0.4.0) · [轨迹元数据发布页](https://github.com/alfworld/alfworld/releases/tag/0.2.2)
+
+```bash
+mkdir -p runs/alfworld-source/logic
+curl -fL --retry 3 https://github.com/alfworld/alfworld/releases/download/0.4.0/json_2.1.2_tw-pddl.zip \
+    -o runs/alfworld-source/games.zip
+curl -fL --retry 3 https://github.com/alfworld/alfworld/releases/download/0.2.2/json_2.1.1_json.zip \
+    -o runs/alfworld-source/trajectories.zip
+for name in alfred.pddl alfred.twl2; do
+    curl -fL --retry 3 "https://raw.githubusercontent.com/alfworld/alfworld/0.4.0/alfworld/data/$name" \
+        -o "runs/alfworld-source/logic/$name" || exit 1
+done
+
+python3 prepare_alfworld.py extract \
+    --games-zip runs/alfworld-source/games.zip \
+    --trajectories-zip runs/alfworld-source/trajectories.zip \
+    --logic-dir runs/alfworld-source/logic \
+    --out runs/alfworld-data-minimal
+```
+
+只需上传打包后的最小目录。将 `YOUR_SERVER` 换成实际 SSH 主机。
+
+```bash
+tar -czf runs/alfworld-data-minimal.tar.gz -C runs alfworld-data-minimal
+scp runs/alfworld-data-minimal.tar.gz labuser@YOUR_SERVER:~/
+```
+
+### 在服务器解包并检查
+
+在包含本实现的服务器 checkout 中执行。若系统 Python 缺少 `ensurepip`，可先用 Conda 创建 `.venv`。如有上次失败留下的 `.venv`，先移到同名备份目录之外。
+
+```bash
+cd ~/motivation_experiments
+mkdir -p runs
+tar -xzf ~/alfworld-data-minimal.tar.gz -C runs
+export ALFWORLD_DATA="$PWD/runs/alfworld-data-minimal"
+
+# 可选。仅在使用 Conda 且尚未创建可用的 .venv 时执行。
+# conda create -y --prefix "$PWD/.venv" python=3.11 pip
+
+bash setup_server.sh --task-plan plans/alfworld-targeted-seed42.json
+```
+
+该安装模式检出锁定的上游源码并安装 Python 依赖。它核对每个游戏和轨迹 JSON 的 SHA256，并从各阶段选一个实例检查 reset。数据缺失或校验失败时退出。也可运行完整的离线环境测试，使用各游戏自带的 walkthrough 执行全部 54 个实例。
+
+```bash
+ALFWORLD_FROZEN_DATA="$ALFWORLD_DATA" .venv/bin/python -m unittest discover \
+    -s tests -p test_frozen_dataset.py -v
+```
+
+### 全量文本数据模式
+
+扩大实验规模时，使用另一个数据目录运行 `setup_server.sh`，并在新实验中省略 `--task-plan` 以重新采样。脚本可复用已有全量数据，缺失时下载官方轨迹与文本游戏 ZIP。两种模式都无需 MaskRCNN。
+
+```bash
+export ALFWORLD_DATA="$PWD/alfworld-data"
+bash setup_server.sh
+```
 
 ## 配置 MaaS
 
@@ -63,17 +124,19 @@ export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
 
 使用 [定向配置](configs/alfworld-maas-targeted.yaml) 将每个阶段集中到 Clean & Place、Heat & Place、Cool & Place。默认仍抽取 18、24、12 个任务，种子为 42，总预算为 12 小时。对照配置 `configs/alfworld-maas-pilot.yaml` 保留原有六类 uniform 采样。抽样依据、相似度定义和外推边界见 [采样协议](SAMPLING.md)。
 
-安装环境后先离线冻结清单。这一步不需要 MaaS 凭据。
+安装最小数据集后，先导入并校验已有的冻结清单。这一步不需要 MaaS 凭据，也无需扫描其他游戏。
 
 ```bash
 .venv/bin/python run_motivation.py \
     --config configs/alfworld-maas-targeted.yaml \
+    --task-plan plans/alfworld-targeted-seed42.json \
+    --data "$ALFWORLD_DATA" \
     --out runs/motivation-targeted-seed42 --plan-only
 
 cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-seed42/task_plan.json
 ```
 
-`cmp` 可核对服务器使用的官方数据与仓库所附清单是否一致。配置 MaaS 后，继续同一目录以验证并执行冻结清单。
+`cmp` 可确认运行目录中的清单与仓库版本完全一致。配置 MaaS 后，用同一运行目录继续。恢复时会复查所选文件的 SHA256。
 
 ```bash
 .venv/bin/python -u run_motivation.py \

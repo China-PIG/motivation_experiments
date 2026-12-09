@@ -3,11 +3,16 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ ${1:-} == --help ]]; then
-    printf '%s\n' 'Usage: bash setup_server.sh' 'Optional variables: PYTHON, ALFWORLD_DATA.'
+    printf '%s\n' 'Usage: bash setup_server.sh [--task-plan PATH]' \
+        'With --task-plan, verify existing data for that panel without downloading ALFWorld assets.' \
+        'Optional variables: PYTHON, ALFWORLD_DATA.'
     exit 0
 fi
-if (( $# )); then
-    printf 'Use environment variables for configuration. See bash setup_server.sh --help.\n' >&2
+task_plan=
+if [[ $# == 2 && $1 == --task-plan && -n $2 ]]; then
+    task_plan=$2
+elif (( $# )); then
+    printf 'See bash setup_server.sh --help.\n' >&2
     exit 2
 fi
 
@@ -52,6 +57,12 @@ printf '\nInstalling Python dependencies\n'
 export PATH="$PWD/.venv/bin:$PATH"
 "$venv_python" -m pip install 'alfworld==0.4.2' 'textworld[pddl]==1.8.0' openai pyyaml requests termcolor matplotlib
 
+if [[ -n "$task_plan" ]]; then
+    "$venv_python" prepare_alfworld.py verify --task-plan "$task_plan" \
+        --data "$ALFWORLD_DATA" --check-environment
+    exit
+fi
+
 if ! "$venv_python" - <<'PY'
 import os
 from pathlib import Path
@@ -61,7 +72,7 @@ raise SystemExit(bool(missing_data(Path(os.environ["ALFWORLD_DATA"]))))
 PY
 then
     printf '\nDownloading ALFWorld data to %s\n' "$ALFWORLD_DATA"
-    .venv/bin/alfworld-download --data-dir "$ALFWORLD_DATA"
+    "$venv_python" prepare_alfworld.py full --out "$ALFWORLD_DATA"
 else
     printf '\nUsing existing ALFWorld data at %s\n' "$ALFWORLD_DATA"
 fi

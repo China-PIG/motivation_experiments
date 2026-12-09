@@ -42,6 +42,6 @@ Clean、Heat、Cool 共享查找、拿取和放置结构，且在中间处理操
 
 ## 冻结与复核
 
-`--plan-only` 在无 MaaS 配置的情况下生成 `config.json`、`task_plan.json` 和 `task_plan_lock.json`。两个系统复用完全相同的实例和顺序。正式运行通过 `--resume` 读取冻结清单，检查配置哈希、清单哈希和所选文件。默认总预算为 12 小时。已有预算控制若截短 Stream，只执行事先确定的共同前缀。
+`--plan-only` 在无 MaaS 配置的情况下生成 `config.json`、`task_plan.json` 和 `task_plan_lock.json`。使用 `--task-plan plans/alfworld-targeted-seed42.json` 可直接导入仓库清单并使用对应的最小数据集。两个系统复用完全相同的实例和顺序。正式运行通过 `--resume` 读取冻结清单，检查配置哈希、清单哈希和所选文件。默认总预算为 12 小时。已有预算控制若截短 Stream，只执行事先确定的共同前缀。
 
 仓库中的 [种子 42 定向清单](plans/alfworld-targeted-seed42.json) 使用官方 [ALFWorld 0.2.2 任务元数据](https://github.com/alfworld/alfworld/releases/tag/0.2.2) 和 [0.4.0 文本游戏](https://github.com/alfworld/alfworld/releases/tag/0.4.0) 生成。复现命令见 [SERVER_RUN.md](SERVER_RUN.md)。
