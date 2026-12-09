@@ -182,7 +182,11 @@ def generate(root):
     save(analysis / "cases.json", cases)
     report = {
         **status, "systems": summary, "bootstrap_tasks": len(bootstrap), "preflight": preflight,
-        "task_distribution": registered.get("distribution"), "budget": budget,
+        "task_distribution": registered.get("distribution"),
+        "sampling": {"mode": registered.get("sampling", {}).get("mode", cfg.get("sampling", "uniform")),
+                     "policy": registered.get("sampling", {}).get("policy"),
+                     "similarity": registered.get("similarity"), "shortfall": registered.get("shortfall")},
+        "budget": budget,
         "api_usage": read(root / "api_usage.json", {}), "adaptation": ADAPTATION,
         "survival": all_survival, "replay_metrics": all_metrics,
     }
@@ -207,6 +211,12 @@ def markdown(report, plots):
         lines += [report["reason"], ""]
     if report["preflight"]:
         lines += [report["preflight"]["seed_limit"], ""]
+    if report["sampling"]["mode"] == "targeted":
+        lines += [
+            "This exploratory pilot targets tasks with opportunities for experience reuse. Its observed",
+            "frequencies describe the selected panel and cannot estimate prevalence across ALFWorld.",
+            "The frozen [task plan](task_plan.json) records metadata-only selection and structural similarities.", "",
+        ]
     for system, row in report["systems"].items():
         heldout = row["heldout"]
         lines += [f"## {system}", "",

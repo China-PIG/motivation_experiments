@@ -4,21 +4,21 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from importlib.metadata import version
 from itertools import zip_longest
-from pathlib import Path
 import random
 from statistics import mean
 import subprocess
 import threading
 import time
 
-from run_alfworld import (EXPEL, RB, ROOT, TASK_GROUPS, UPSTREAM, action_from, action_prompt,
-                          choose_games, expel_sources, initial_state, load_environments,
+from run_alfworld import (EXPEL, RB, ROOT, UPSTREAM, action_from, action_prompt,
+                          expel_sources, initial_state, load_environments,
                           missing_data, play, prompt_layout, reasoningbank_prompts, render_context,
-                          task_group, transcript, upstream, utc_now)
+                          transcript, upstream, utc_now)
 
 from .api import MaaS, RejectedSeed
 from .memory import empty_bank, learn, lifecycle, retrieve, screen, version_key, without_bank, without_blocks
 from .replay import candidate_key, match_random, replay_plan, summarize_replay
+from .sampling import freeze_task_plan, task_plan as task_plan
 from .storage import checkpoints, digest, file_digest, read, save, seeded
 
 
@@ -55,39 +55,11 @@ class EpisodeDataset:
             return LockedEnvironment(self.dataset.init_env(batch_size))
 
 
-def task_plan(data, train, unseen, cfg):
-    data = data.resolve()
-
-    def unique(games):
-        return list(dict.fromkeys(Path(game).resolve() for game in games))
-
-    def instance(game):
-        return game.parent.parent.name, game.parent.name
-
-    train, unseen = unique(train), unique(unseen)
-    bootstrap = choose_games(train, cfg["bootstrap_tasks"], cfg["seed"])
-    used = set(bootstrap)
-    stream_pool = [game for game in train if game not in used]
-    stream = choose_games(stream_pool, cfg["stream_tasks"], cfg["seed"] + 1) if stream_pool else []
-    training_instances = {instance(game) for game in bootstrap + stream}
-    heldout_pool = [game for game in unseen if instance(game) not in training_instances]
-    heldout = choose_games(heldout_pool, cfg["heldout_tasks"], cfg["seed"] + 2) if heldout_pool else []
-    plan = {"seed": cfg["seed"], "sampling_seeds": dict(zip(
-        ("bootstrap", "stream", "heldout"), range(cfg["seed"], cfg["seed"] + 3))),
-        "available": {
-            "train": {group: sum(task_group(game) == group for game in train) for group in TASK_GROUPS},
-            "valid_unseen": {group: sum(task_group(game) == group for game in unseen) for group in TASK_GROUPS},
-        }}
-    for stage, split, games in (("bootstrap", "train", bootstrap), ("stream", "train", stream),
-                                ("heldout", "valid_unseen", heldout)):
-        plan[stage] = [{
-            "id": "/".join([split, *instance(game)]), "path": game.relative_to(data).as_posix(),
-            "group": task_group(game), "split": split, "game_sha256": file_digest(game),
-        } for game in games]
-    plan["distribution"] = {stage: {group: sum(t["group"] == group for t in plan[stage])
-                                     for group in TASK_GROUPS}
-                            for stage in ("bootstrap", "stream", "heldout")}
-    return plan
+def load_task_environment(data, cfg):
+    missing = missing_data(data)
+    if missing:
+        raise ValueError("Missing ALFWorld data. Run bash setup_server.sh: " + ", ".join(missing))
+    return load_environments(data, cfg["max_steps"])
 
 
 def first_state(dataset, path):
@@ -119,11 +91,8 @@ class Experiment:
             if not (path / ".git").exists() or git_commit(path) != expected:
                 raise ValueError(f"Expected {path.name} at {expected}. Run bash setup_server.sh")
             upstream_commits[path.name] = {"url": url, "commit": expected}
-        missing = missing_data(self.data)
-        if missing:
-            raise ValueError("Missing ALFWorld data. Run bash setup_server.sh: " + ", ".join(missing))
-        self.train, self.unseen = load_environments(self.data, self.cfg["max_steps"])
-        self.plan = task_plan(self.data, self.train.game_files, self.unseen.game_files, self.cfg)
+        self.train, self.unseen = load_task_environment(self.data, self.cfg)
+        self.plan = freeze_task_plan(self.root, self.data, self.train.game_files, self.unseen.game_files, self.cfg)
         self.sources = {"reasoningbank": reasoningbank_prompts(), "expel": expel_sources()}
         self.shots = upstream(EXPEL / "prompts/alfworld.py", ("d", "PREFIXES", "FEWSHOTS"))["FEWSHOTS"]
         files = [ROOT / "run_alfworld.py", ROOT / "run_motivation.py", *sorted((ROOT / "motivation").glob("*.py")),
@@ -146,19 +115,13 @@ class Experiment:
                 "seed_mode": self.cfg["api"]["seed"],
             },
         }
-        for task in [*self.plan["bootstrap"], *self.plan["stream"], *self.plan["heldout"]]:
-            source = (self.data / task["path"]).with_name("traj_data.json")
-            task["trajectory_metadata_sha256"] = file_digest(source)
         manifest["task_plan_sha256"] = digest(self.plan)
         previous = read(self.root / "manifest.json")
         if previous:
             for key, value in manifest.items():
                 if key not in {"dataset_root_at_creation", "source_commit"} and previous[key] != value:
                     raise ValueError(f"Resume blocked because the registered {key} changed")
-            if read(self.root / "task_plan.json") != self.plan:
-                raise ValueError("The saved task plan differs from the regenerated plan")
         else:
-            save(self.root / "task_plan.json", self.plan)
             save(self.root / "manifest.json", {**manifest, "created_at_utc": utc_now()})
 
     def preflight(self):

@@ -1,6 +1,7 @@
 seed: 42
 systems: [reasoningbank, expel]
 dataset: alfworld
+sampling: uniform
 bootstrap_tasks: 18
 stream_tasks: 24
 heldout_tasks: 12

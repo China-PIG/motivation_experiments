@@ -8,8 +8,9 @@ from pathlib import Path
 import signal
 
 from motivation.api import ROLES, settings
-from motivation.protocol import Experiment, SYSTEMS
+from motivation.protocol import Experiment, SYSTEMS, load_task_environment
 from motivation.report import generate
+from motivation.sampling import freeze_task_plan
 from motivation.storage import Budget, BudgetStop, read, save
 from run_alfworld import ROOT, utc_now
 
@@ -43,6 +44,8 @@ def config_from(path):
             raise ValueError(f"{field} lies outside the supported range")
     if config["dataset"] != "alfworld" or config["systems"] != list(SYSTEMS):
         raise ValueError("This protocol requires ALFWorld with reasoningbank and expel")
+    if config["sampling"] not in ("uniform", "targeted"):
+        raise ValueError("sampling must be uniform or targeted")
     api = config["api"]
     if api["seed"] is False:  # PyYAML also parses the unquoted scalar off as false.
         api["seed"] = "off"
@@ -77,10 +80,14 @@ def main(argv=None):
     destination.add_argument("--out", type=Path, help="New experiment directory")
     destination.add_argument("--resume", type=Path, help="Continue an existing experiment")
     parser.add_argument("--budget-hours", type=float, help="Total active wall-time allowance, including prior sessions")
-    parser.add_argument("--preflight-only", action="store_true", help="Check ALFWorld and live model responses, then stop")
+    preparation = parser.add_mutually_exclusive_group()
+    preparation.add_argument("--preflight-only", action="store_true", help="Check ALFWorld and live model responses, then stop")
+    preparation.add_argument("--plan-only", action="store_true", help="Freeze an offline task plan without making API calls")
     args = parser.parse_args(argv)
     if args.resume and args.config:
         parser.error("--resume loads the saved configuration")
+    if args.resume and args.plan_only:
+        parser.error("--plan-only requires a new --out directory")
     root = (args.resume or args.out).resolve()
     try:
         config = (read(root / "config.json") if args.resume
@@ -93,10 +100,10 @@ def main(argv=None):
         if type(hours) not in (int, float) or not 0 < hours < math.inf:
             raise ValueError("The time budget must be positive and finite")
         already_done = bool(args.resume and read(root / "run_status.json", {}).get("status") == "complete")
-        connection = None if already_done else settings(config["api"]["models"])
-        manifest = read(root / "manifest.json", {})
-        data = args.data or Path(os.getenv("ALFWORLD_DATA")
-                                or manifest.get("dataset_root_at_creation") or ROOT / "alfworld-data")
+        connection = None if already_done or args.plan_only else settings(config["api"]["models"])
+        manifest = read(root / "manifest.json") or read(root / "task_plan_lock.json", {})
+        data = (args.data or Path(os.getenv("ALFWORLD_DATA")
+                                 or manifest.get("dataset_root_at_creation") or ROOT / "alfworld-data")).resolve()
         if not args.resume:
             root.mkdir(parents=True, exist_ok=False)
     except (OSError, ValueError) as exc:
@@ -112,9 +119,20 @@ def main(argv=None):
             print(f"complete: {root / 'report.md'}", flush=True)
             return 0
         if not args.resume:
+            if args.plan_only:
+                config["wall_time_budget_hours"] = hours
             save(root / "config.json", config)
+        if args.plan_only:
+            try:
+                train, unseen = load_task_environment(data, config)
+                plan = freeze_task_plan(root, data, train.game_files, unseen.game_files, config)
+            except (ImportError, OSError, ValueError) as exc:
+                parser.error(str(exc))
+            counts = ", ".join(f"{stage}={len(plan[stage])}" for stage in ("bootstrap", "stream", "heldout"))
+            print(f"Frozen {config['sampling']} plan ({counts}): {root / 'task_plan.json'}")
+            return 0
         budget = Budget(root, hours)
-        experiment = Experiment(root, config, data.resolve(), budget, connection)
+        experiment = Experiment(root, config, data, budget, connection)
         status, message, exit_code = "partial", None, 0
 
         def stop(signum, frame):

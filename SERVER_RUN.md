@@ -59,6 +59,29 @@ export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
 
 恢复使用原配置、源文件校验和、模型、依赖版本、任务清单和已冻结的计划。预算按历次活跃运行累计，可在恢复命令中调整总时长。已确定的缩减会保留在该运行中。已提交的任务不会再次更新原生记忆。中断的任务会从环境初始状态恢复，并通过请求指纹检查复用已保存的模型响应。若进程在服务端收到请求后、客户端保存响应前被终止，该请求可能需要再次发送。离线分析命令可从已提交的检查点重新生成图表和报告。
 
+## 定向采样先导实验
+
+使用 [定向配置](configs/alfworld-maas-targeted.yaml) 将每个阶段集中到 Clean & Place、Heat & Place、Cool & Place。默认仍抽取 18、24、12 个任务，种子为 42，总预算为 12 小时。对照配置 `configs/alfworld-maas-pilot.yaml` 保留原有六类 uniform 采样。抽样依据、相似度定义和外推边界见 [采样协议](SAMPLING.md)。
+
+安装环境后先离线冻结清单。这一步不需要 MaaS 凭据。
+
+```bash
+.venv/bin/python run_motivation.py \
+    --config configs/alfworld-maas-targeted.yaml \
+    --out runs/motivation-targeted-seed42 --plan-only
+
+cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-seed42/task_plan.json
+```
+
+`cmp` 可核对服务器使用的官方数据与仓库所附清单是否一致。配置 MaaS 后，继续同一目录以验证并执行冻结清单。
+
+```bash
+.venv/bin/python -u run_motivation.py \
+    --resume runs/motivation-targeted-seed42 --budget-hours 12
+```
+
+两个系统共用任务清单和任务顺序。清单在 API preflight 之前固定。报告保留所有观察到的结果，定向面板上的有害经验频率仅适用于该先导实验。
+
 ## 协议与证据判定
 
 1. Bootstrap 用共享的无记忆任务轨迹分别建立两个 `M0`。ReasoningBank 提炼成功和失败轨迹并追加条目。ExpeL 收集成功示例，先做同一任务的成败对比，再做固定种子打乱的成功批次提炼。
@@ -73,7 +96,7 @@ export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
 
 | 路径 | 内容 |
 | --- | --- |
-| `manifest.json`、`config.json`、`task_plan.json` | 模型和参数、依赖与上游提交、源码和提示哈希、采样种子、准确游戏路径、实际分布 |
+| `manifest.json`、`config.json`、`task_plan.json`、`task_plan_lock.json` | 模型和参数、依赖与上游提交、采样模式、种子、准确游戏路径、选择依据、分布和相似度，及冻结清单的校验和 |
 | `preflight.json`、`budget.json`、`api_usage.json` | 模型动作检查、计时和采样收缩、角色级用量 |
 | `bootstrap/trajectories.jsonl`、`*/M0.json` | 共享轨迹及两套独立初始化结果 |
 | `*/stream/`、`*/memory_versions/` | 逐任务原子提交及可按版本查阅的记忆快照 |
