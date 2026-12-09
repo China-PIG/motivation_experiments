@@ -76,19 +76,15 @@ bash setup_server.sh
 
 ## 配置 MaaS
 
-在服务器的 Bash 会话中使用已开通的华为云 MaaS OpenAI-compatible Chat Completions 地址和模型。参考 [配置模板](configs/maas.env.example)。优先读取 `MAAS_BASE_URL`、`MAAS_API_KEY`、`MAAS_MODEL`，逐项回退到 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`MEMORY_MODEL`。兼容变量也应指向已开通的 MaaS 服务。
+在服务器的 Bash 会话中加载华为云 MaaS V2 的 [配置模板](configs/maas.env.example)。脚本会复用已注入的 `MAAS_API_KEY`，缺失时交互读取。模板中的 Base URL 为 `https://api.modelarts-maas.com/v2`。
 
 ```bash
-read -rp 'Huawei Cloud MaaS base URL: ' MAAS_BASE_URL
-read -rp 'Huawei Cloud MaaS model: ' MAAS_MODEL
-if [[ -z ${MAAS_API_KEY:-} ]]; then
-    read -rsp 'Huawei Cloud MaaS API key: ' MAAS_API_KEY
-    printf '\n'
-fi
-export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
+source configs/maas.env.example
 ```
 
-默认三个角色使用同一模型。可在 YAML 的 `api.models` 为 `task_agent`、`experience_writer` 和 `reflection` 分别填写已开通的模型名。请求默认不发送 `chat_template_kwargs`。客户端限制全局并发，对 429 共享退避窗口并尊重 `Retry-After`，对瞬时错误执行有限指数退避。保存角色级请求次数、Token、延迟及失败状态。可选配置 `api.max_requests`，上限包括重试和失败请求。如需把 API 返回的 Token 折算为估计金额，在 `api.cost_currency` 填计价币种，按角色在 `api.prices_per_million` 填 `input` 和 `output` 的每百万 Token 单价。缺失的用量另列，金额以云端账单为准。
+定向配置将 Task Agent、Experience Writer 和 Reflection 全部固定为 `deepseek-v4.1-flash-1017`。使用 `api.thinking.type: disabled` 关闭思考，并以同一 `api.temperature: 0` 覆盖两套系统的请求温度。Task Agent 保留 48 Token 的 `max_tokens`。请求只发送一个输出长度字段。V2 规范未列出 `seed`，因此定向配置关闭请求 seed，本地任务和分组种子仍生效。思考模式、有效温度和 seed 策略写入 manifest，请求内容同时参与断点指纹校验。 [华为云 MaaS V2 对话 API](https://support.huaweicloud.com/model-call-maas/model-call-019.html)
+
+其他配置可通过 `MAAS_MODEL` 为各角色设置默认模型，或用 YAML 的 `api.models` 指定各角色的模型。地址、密钥和默认模型的环境变量分别兼容 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 和 `MEMORY_MODEL`。省略 `api.thinking` 时请求沿用服务端默认值，省略 `api.temperature` 时沿用各调用的原始温度。客户端限制全局并发，对 429 共享退避窗口并尊重 `Retry-After`，对瞬时错误执行有限指数退避。保存角色级请求次数、Token、延迟及失败状态。可选配置 `api.max_requests`，上限包括重试和失败请求。如需把 API 返回的 Token 折算为估计金额，在 `api.cost_currency` 填计价币种，按角色在 `api.prices_per_million` 填 `input` 和 `output` 的每百万 Token 单价。缺失的用量另列，金额以云端账单为准。
 
 ## 启动与恢复
 
@@ -124,23 +120,23 @@ export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
 
 使用 [定向配置](configs/alfworld-maas-targeted.yaml) 将每个阶段集中到 Clean & Place、Heat & Place、Cool & Place。默认仍抽取 18、24、12 个任务，种子为 42，总预算为 12 小时。对照配置 `configs/alfworld-maas-pilot.yaml` 保留原有六类 uniform 采样。抽样依据、相似度定义和外推边界见 [采样协议](SAMPLING.md)。
 
-安装最小数据集后，先导入并校验已有的冻结清单。这一步不需要 MaaS 凭据，也无需扫描其他游戏。
+安装最小数据集后，用新目录导入并校验冻结清单。这一步不需要 MaaS 凭据，也无需扫描其他游戏。已有运行目录的配置在恢复时会继续使用原副本。
 
 ```bash
 .venv/bin/python run_motivation.py \
     --config configs/alfworld-maas-targeted.yaml \
     --task-plan plans/alfworld-targeted-seed42.json \
     --data "$ALFWORLD_DATA" \
-    --out runs/motivation-targeted-seed42 --plan-only
+    --out runs/motivation-targeted-deepseek-seed42 --plan-only
 
-cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-seed42/task_plan.json
+cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-deepseek-seed42/task_plan.json
 ```
 
 `cmp` 可确认运行目录中的清单与仓库版本完全一致。配置 MaaS 后，用同一运行目录继续。恢复时会复查所选文件的 SHA256。
 
 ```bash
 .venv/bin/python -u run_motivation.py \
-    --resume runs/motivation-targeted-seed42 --budget-hours 12
+    --resume runs/motivation-targeted-deepseek-seed42 --budget-hours 12
 ```
 
 两个系统共用任务清单和任务顺序。清单在 API preflight 之前固定。报告保留所有观察到的结果，定向面板上的有害经验频率仅适用于该先导实验。
@@ -150,7 +146,7 @@ cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-seed42/task_pla
 1. Bootstrap 用共享的无记忆任务轨迹分别建立两个 `M0`。ReasoningBank 提炼成功和失败轨迹并追加条目。ExpeL 收集成功示例，先做同一任务的成败对比，再做固定种子打乱的成功批次提炼。
 2. Stream 的每个任务使用更新前的快照。一次原生学习提交包含任务和重试、交付块、完整的更新后状态与原生事件。ExpeL 对成功或重试成功的任务保存示例，有成败轨迹时做比较，成功批次累积满八条后才做批次提炼。原生 `AGREE`、`REMOVE` 对应权重增减，规则仅在原生操作清退时记录删除。正文编辑产生新的内容版本。
 3. 筛选只使用 Stream 中新创建的正文版本，包含 Stream 中原生编辑得到的新版本。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。根据任务实际结果选历史重放任务，优先包含失败任务和可取得的成功任务。
-4. 历史重放独立 reset，匹配原始初始观察和动作菜单。Original 重新执行。Remove-Target 从归档 Prompt 中只减掉指定文本块。Remove-Random 从当时交付的其他块里以固定种子选相同类别、长度介于目标 0.5–2 倍的块。无匹配时保留 Original 与 Remove-Target，并将随机对照记为 `unavailable`。比较组保留相同的 Prompt 设置、其他记忆和步数。默认向 API 请求每步配对 seed。如果端点明确拒绝 seed，preflight 切换为无 seed。可用 `api.seed: off` 显式禁用。接受参数本身不能证明服务端实际遵守随机种子。
+4. 历史重放独立 reset，匹配原始初始观察和动作菜单。Original 重新执行。Remove-Target 从归档 Prompt 中只减掉指定文本块。Remove-Random 从当时交付的其他块里以固定种子选相同类别、长度介于目标 0.5–2 倍的块。无匹配时保留 Original 与 Remove-Target，并将随机对照记为 `unavailable`。比较组保留相同的 Prompt 设置、其他记忆和步数。`api.seed: auto` 会请求每步配对 seed，端点明确拒绝时 preflight 切换为无 seed。定向 DeepSeek 配置使用 `api.seed: off`。接受参数本身不能证明服务端实际遵守随机种子。
 5. 每个候选先在任务内对配对重放成功差取均值，再跨任务取均值。随机校正只使用完成三臂配对的样本。至少两个不同任务上目标删除同时优于 Original 和 Remove-Random，整体危害估计 `H` 为正，且两臂目标效应、匹配三臂内目标效应及随机校正效应的 95% 配对嵌套 bootstrap 描述性区间均下界大于零、宽度至多 1.0，才标记 `preliminary_harm`。否则根据完整性和效应方向记为 `inconclusive` 或 `no_positive_evidence`。小样本须按探索性解释。
 6. 回查具备初步危害证据的版本，分别记录首次和末次交付、关联失败、之后经过的任务、提炼轮次、内容编辑、移除及最终是否保留原版本。
 7. 独立验证在冻结的最终库中同时删除仍存留且通过历史重放的版本，并重新检索。能匹配时在同一最终库构造同类型近似长度的随机删除对照。候选和干预在测试前冻结。报告全测试面板及 Original 会交付目标版本的子集。没有可删的验证版本时只评估 Original。

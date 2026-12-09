@@ -55,6 +55,13 @@ def config_from(path):
             or not isinstance(api["timeout_seconds"], (int, float))
             or not 0 < api["timeout_seconds"] < math.inf):
         raise ValueError("Invalid api.seed or api.timeout_seconds")
+    thinking = api["thinking"]
+    if (thinking is not None and (not isinstance(thinking, dict) or set(thinking) != {"type"}
+                                  or thinking["type"] not in ("enabled", "disabled"))):
+        raise ValueError("api.thinking must be null or specify type: enabled or disabled")
+    temperature = api["temperature"]
+    if temperature is not None and (type(temperature) not in (int, float) or not 0 <= temperature <= 2):
+        raise ValueError("api.temperature must be null or in [0, 2]")
     if api["max_requests"] is not None and (type(api["max_requests"]) is not int or api["max_requests"] < 1):
         raise ValueError("api.max_requests must be null or a positive integer")
     if (not isinstance(api["models"], dict) or set(api["models"]) - set(ROLES)

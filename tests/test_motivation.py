@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import re
@@ -8,13 +9,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from motivation.api import APIError, MaaS, settings
+from motivation.api import APIError, MaaS, ROLES, settings
 from motivation.memory import empty_bank, learn, lifecycle, retrieve, screen, version_key, without_bank, without_blocks
 from motivation.protocol import Experiment, task_plan
 from motivation.replay import match_random, summarize_replay
 from motivation.report import generate
 from motivation.storage import Budget, BudgetStop, checkpoints, read, save
-from run_alfworld import TASK_GROUPS, expel_sources, prompt_layout, reasoningbank_prompts, render_context
+from run_alfworld import ROOT, TASK_GROUPS, expel_sources, prompt_layout, reasoningbank_prompts, render_context
 from run_motivation import DEFAULT_CONFIG, config_from, main
 
 
@@ -216,6 +217,56 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(models["task_agent"], "default-model")
         self.assertEqual(models["reflection"], "override-model")
 
+    def test_deepseek_v2_uses_one_model_and_disables_thinking_on_the_wire(self):
+        import httpx
+        from openai import OpenAI
+
+        target = config_from(ROOT / "configs/alfworld-maas-targeted.yaml")["api"]
+        base = "https://api.modelarts-maas.com/v2"
+        with patch.dict(os.environ, {"MAAS_BASE_URL": base, "MAAS_API_KEY": "test-key"}, clear=True):
+            connection = settings(target["models"])
+        requests = []
+
+        def respond(request):
+            requests.append((str(request.url), json.loads(request.content)))
+            return httpx.Response(200, json={
+                "id": "mock-completion", "object": "chat.completion", "created": 0,
+                "model": "deepseek-v4.1-flash-1017",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "1"},
+                             "finish_reason": "stop"}],
+            })
+
+        http = httpx.Client(transport=httpx.MockTransport(respond))
+        with OpenAI(base_url=base, api_key="test-key", http_client=http, max_retries=0) as client:
+            api = MaaS(self.root, connection, target, self.budget, client=client)
+            for role, limit in zip(ROLES, (48, 600, 160)):
+                self.assertEqual(api.ask(role, role, "Prompt", limit, temperature=1, seed=42), "1")
+        self.assertEqual(len(requests), 3)
+        for (url, payload), limit in zip(requests, (48, 600, 160)):
+            self.assertEqual(url, base + "/chat/completions")
+            self.assertEqual(payload, {
+                "model": "deepseek-v4.1-flash-1017", "messages": [{"role": "user", "content": "Prompt"}],
+                "max_tokens": limit, "temperature": 0, "thinking": {"type": "disabled"},
+            })
+
+    def test_thinking_mode_changes_the_checkpoint_fingerprint(self):
+        self.config["thinking"] = {"type": "disabled"}
+        self.assertEqual(self.api(lambda **values: completion("1")).ask("action", "task_agent", "Prompt", 48), "1")
+        restored = self.api(lambda **values: self.fail("Cached request called the provider"))
+        self.assertEqual(restored.ask("action", "task_agent", "Prompt", 48), "1")
+        self.config["thinking"] = {"type": "enabled"}
+        with self.assertRaisesRegex(APIError, "settings changed"):
+            restored.ask("action", "task_agent", "Prompt", 48)
+
+    def test_invalid_thinking_and_temperature_are_rejected(self):
+        path = self.root / "config.yaml"
+        for config, error in (("thinking: {type: auto}", "api.thinking"),
+                              ("temperature: 2.01", "api.temperature")):
+            with self.subTest(config=config):
+                path.write_text(f"api:\n  {config}\n")
+                with self.assertRaisesRegex(ValueError, error):
+                    config_from(path)
+
     def test_429_retry_backoff_and_checkpoint(self):
         calls = []
         delays = []
@@ -335,7 +386,7 @@ class TestFullProtocol(unittest.TestCase):
             cfg = config_from(DEFAULT_CONFIG)
             cfg.update(bootstrap_tasks=1, stream_tasks=6, heldout_tasks=2, smoke_tasks=1,
                        max_steps=1, replay_repetitions=1)
-            cfg["api"]["max_retries"] = 0
+            cfg["api"].update(max_retries=0, thinking={"type": "disabled"}, temperature=0)
             save(root / "config.json", cfg)
             sampled = task_plan(data, train, unseen, cfg)
             first_stream = Path(sampled["stream"][0]["path"]).parent.name
@@ -386,6 +437,11 @@ class TestFullProtocol(unittest.TestCase):
                 self.assertEqual(len(calls), total)
                 self.assertEqual((root / "expel/final_bank.json").read_bytes(), frozen)
                 run.api.usage()
+            generation = read(root / "manifest.json")["generation"]
+            self.assertEqual(generation["thinking"], {"type": "disabled"})
+            self.assertEqual(generation["task_agent"]["max_tokens"], 48)
+            self.assertEqual(generation["reasoningbank_writer"], generation["expel_writer"])
+            self.assertEqual(generation["reasoningbank_writer"]["temperature"], 0)
             groups = checkpoints(root / "expel/replay/groups")
             self.assertEqual(len(groups), 6)
             for group in groups:

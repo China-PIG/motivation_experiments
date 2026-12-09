@@ -19,6 +19,8 @@ api:
   max_retries: 3
   max_requests: null
   seed: auto
+  thinking: null
+  temperature: null
   models: {}
   cost_currency: null
   prices_per_million: {}

@@ -27,13 +27,15 @@ def settings(overrides):
     base = os.getenv("MAAS_BASE_URL") or os.getenv("OPENAI_BASE_URL")
     key = os.getenv("MAAS_API_KEY") or os.getenv("OPENAI_API_KEY")
     model = os.getenv("MAAS_MODEL") or os.getenv("MEMORY_MODEL")
-    if not all((base, key, model)):
-        raise ValueError("Set the MaaS endpoint, key and model via MAAS_* or their legacy aliases")
+    models = {role: overrides.get(role, model) for role in ROLES}
+    if not (base and key and all(models.values())):
+        raise ValueError("Set the MaaS endpoint and key via MAAS_* or their legacy aliases, "
+                         "and specify each role's model via api.models or MAAS_MODEL")
     url = urlsplit(base)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or url.hostname in {"localhost", "127.0.0.1", "::1"}):
         raise ValueError("Supply the server's HTTPS MaaS base URL without credentials, query or fragment")
-    return base.rstrip("/"), key, {role: overrides.get(role, model) for role in ROLES}
+    return base.rstrip("/"), key, models
 
 
 def retry_after(headers):
@@ -92,13 +94,20 @@ class MaaS:
 
         return ask
 
+    def temperature_for(self, default):
+        configured = self.config.get("temperature")
+        return default if configured is None else configured
+
     def ask(self, slot, role, prompt, max_tokens, system=None, temperature=0, seed=None, validate=None):
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
         params = dict(model=self.models[role], messages=messages, max_tokens=max_tokens,
-                      temperature=temperature)
-        if seed is not None:
+                      temperature=self.temperature_for(temperature))
+        if seed is not None and self.config.get("seed") != "off":
             params["seed"] = seed
+        thinking = self.config.get("thinking")
+        if thinking is not None:
+            params["extra_body"] = {"thinking": thinking}
         fingerprint = digest(params)
         with closing(sqlite3.connect(self.db)) as db:
             cached = db.execute("SELECT fingerprint, content FROM completions WHERE slot=?", (slot,)).fetchone()

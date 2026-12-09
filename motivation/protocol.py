@@ -115,6 +115,7 @@ class Experiment:
                  RB / "WebArena/prompts/memory_instruction.py", EXPEL / "agent/expel.py",
                  EXPEL / "prompts/templates/human.py", EXPEL / "prompts/alfworld.py",
                  EXPEL / "configs/benchmark/alfworld.yaml"]
+        temperature = self.api.temperature_for
         manifest = {
             "source_commit": git_commit(ROOT), "source_sha256": {str(p.relative_to(ROOT)): file_digest(p) for p in files},
             "upstream": upstream_commits, "models": self.api.models, "endpoint_hash": self.host_hash,
@@ -124,10 +125,12 @@ class Experiment:
                              for name in ("alfred.pddl", "alfred.twl2")},
             "config_sha256": digest(self.cfg),
             "generation": {
-                "task_agent": {"temperature": 0, "max_tokens": 48, "max_steps": self.cfg["max_steps"]},
-                "reasoningbank_writer": {"temperature": 1, "max_tokens": 600},
-                "expel_writer": {"temperature": 0, "max_tokens": 600},
-                "reflection": {"temperature": 0, "max_tokens": 160},
+                "task_agent": {"temperature": temperature(0), "max_tokens": 48,
+                               "max_steps": self.cfg["max_steps"]},
+                "reasoningbank_writer": {"temperature": temperature(1), "max_tokens": 600},
+                "expel_writer": {"temperature": temperature(0), "max_tokens": 600},
+                "reflection": {"temperature": temperature(0), "max_tokens": 160},
+                "thinking": self.cfg["api"].get("thinking"),
                 "seed_mode": self.cfg["api"]["seed"],
             },
         }
