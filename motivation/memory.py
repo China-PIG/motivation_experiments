@@ -87,14 +87,14 @@ def learn(before, attempts, ask, sources, stage, task_index, memory_version, *, 
 
     def critique(successes, failure=None):
         bank["native_updates"] += 1
-        rules, next_id, changes, source_ids, operations, raw = critique_expel(
+        rules, next_id, changes, source_ids, operations, raw, parsing = critique_expel(
             ask, sources, [(key, tuple(value)) for key, value in bank["rules"]],
             bank["next_rule_id"], successes, failure,
         )
         bank["rules"], bank["next_rule_id"] = rules, next_id
         updates.append({
             "update_index": bank["native_updates"], "source_trajectory_ids": source_ids,
-            "kind": "comparison" if failure else "success_batch", "proposals": operations, "output": raw,
+            "kind": "comparison" if failure else "success_batch", "proposals": operations, "output": raw, "parsing": parsing,
         })
         for kind, memory_id, change in changes:
             if kind == "delete":
@@ -184,13 +184,20 @@ def lifecycle(bootstrap, stream):
     return list(versions.values())
 
 
+def screening_rule(cfg):
+    return {"origins": ["bootstrap", "stream"], "attempt": 1,
+            "min_distinct_deliveries": cfg["min_candidate_deliveries"], "min_first_failures": 2,
+            "ranking": ["failure_fraction_desc", "delivery_count_desc", "memory_id", "content_version"],
+            "max_candidates_per_system": cfg["max_harmful_candidates_per_system"]}
+
+
 def screen(versions, min_deliveries):
     selected = []
     for item in versions:
         deliveries = [delivery for delivery in item["deliveries"] if delivery["attempt"] == 1]
         count = len({d["task_id"] for d in deliveries})
-        failures = len(set(item["associated_failed_task_ids"]))
-        if (item["created_in_phase"] == "stream" and item["source_trajectory_ids"]
+        failures = len({d["task_id"] for d in deliveries if not d["success"]})
+        if (item["created_in_phase"] in {"bootstrap", "stream"} and item["source_trajectory_ids"]
                 and count >= min_deliveries and failures >= 2):
             selected.append({**item, "first_attempt_deliveries": deliveries, "delivery_count": count,
                              "failure_count": failures, "failure_fraction": failures / count})

@@ -150,7 +150,7 @@ class TestNativeLearning(unittest.TestCase):
             dict(base, content_version=3, created_in_phase="bootstrap",
                  deliveries=[observed("a", False), observed("b", False), observed("c", True)]),
         ]
-        self.assertEqual([result["content_version"] for result in screen(rows, 3)], [2])
+        self.assertEqual([result["content_version"] for result in screen(rows, 3)], [2, 3])
 
 
 class TestInterventions(unittest.TestCase):
@@ -389,6 +389,7 @@ class TestFullProtocol(unittest.TestCase):
             cfg["api"].update(max_retries=0, thinking={"type": "disabled"}, temperature=0)
             save(root / "config.json", cfg)
             sampled = task_plan(data, train, unseen, cfg)
+            bootstrap_task = Path(sampled["bootstrap"][0]["path"]).parent.name
             first_stream = Path(sampled["stream"][0]["path"]).parent.name
             streams = {Path(t["path"]).parent.name for t in sampled["stream"]}
             lock = Lock()
@@ -410,7 +411,7 @@ class TestFullProtocol(unittest.TestCase):
                     failed_first = task == first_stream and not retry and "Prior experience:" not in prompt
                     # RB intentionally fails to practice retry, but never acquires the ExpeL rules.
                     no_rules = task in streams and "Prior experience:" not in prompt and not retry
-                    return completion("1" if locked or failed_first or no_rules else "2")
+                    return completion("1" if task == bootstrap_task or locked or failed_first or no_rules else "2")
                 if prompt.startswith("**Query:**"):
                     return completion("Consider opening the cabinet.")
                 if "add, edit or remove rules" in system and "STATUS: FAIL" in prompt:
@@ -449,7 +450,11 @@ class TestFullProtocol(unittest.TestCase):
                     self.assertEqual(outcome["initial_observation"],
                                      group["arms"]["original"]["initial_observation"])
                     self.assertEqual(outcome["seed"], group["arms"]["original"]["seed"])
-                self.assertEqual(set(group["arms"]), {"original", "remove_target", "remove_random"})
+                expected = {"original", "remove_target"}
+                if group["random_status"] == "available":
+                    expected.add("remove_random")
+                self.assertEqual(set(group["arms"]), expected)
+            self.assertTrue(any(g["random_status"] == "available" for g in groups))
             holdout = checkpoints(root / "expel/heldout/groups")
             self.assertEqual(len(holdout), 2)
             self.assertTrue(all(group["delivered_targets"] for group in holdout))

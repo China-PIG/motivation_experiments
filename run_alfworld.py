@@ -199,17 +199,25 @@ def check_environment(dataset):
         dataset.game_files = games
 
 
-def action_from(response, choices):
+def action_from(response, choices, *, legacy=False):
     line = response.strip().splitlines()[0] if response.strip() else ""
     line = re.sub(r"^(?:action\s*:\s*|>\s*)", "", line, flags=re.I).strip()
     if line.isdecimal() and 1 <= int(line) <= len(choices):
         return choices[int(line) - 1]
+    if not legacy:
+        numbered = re.fullmatch(r"(\d+)[.)]\s*(.*)", line)
+        if numbered:
+            index, command = int(numbered[1]), numbered[2].strip().lower()
+            if command in choices:
+                return command
+            if not command and 1 <= index <= len(choices):
+                return choices[index - 1]
     return line.lower()
 
 
 AGENT_INSTRUCTION = (
     "Solve the ALFWorld household task. Choose one admissible action per turn. "
-    "Reply with its number or exact command, on one line."
+    "Reply with only the menu number or exact command on one line, without explanation."
 )
 
 
@@ -245,7 +253,7 @@ def render_context(layout, memory_blocks):
 
 
 def play(dataset, game, split, attempt, ask, max_steps, static_examples,
-         memory=lambda goal: [], retry_note="", *, replay_of=None):
+         memory=lambda goal: [], retry_note="", *, replay_of=None, legacy_actions=False):
     dataset.game_files = [str(game)]
     env = dataset.init_env(batch_size=1)
     try:
@@ -265,15 +273,17 @@ def play(dataset, game, split, attempt, ask, max_steps, static_examples,
         for step in range(max_steps):
             choices = sorted(set(info["admissible_commands"][0]))
             response = ask(action_prompt(context, step, choices), max_tokens=48)
-            action = action_from(response, choices)
-            if action in choices:
+            action = action_from(response, choices, legacy=legacy_actions)
+            admissible = action in choices
+            if admissible:
                 observations, _, done, info = env.step([action])
                 observation = observations[0].strip()
                 success = bool(info["won"][0])
             else:
                 done = [False]
                 observation = "Invalid action. Choose one of the admissible actions."
-            steps.append({"action": action, "observation": observation, "admissible_actions": choices})
+            steps.append({"action": action, "observation": observation, "admissible_actions": choices,
+                          "valid_action": admissible, "response": response})
             context.append(f"> {action}\n{observation}")
             if success or done[0]:
                 break
@@ -351,6 +361,41 @@ def expel_sources():
     return native, templates, prompts
 
 
+EXPEL_OUTPUT_FORMAT = (
+    "Output only one operation per line in the following literal syntax, without angle brackets, XML, "
+    "bullet points, or code fences. Rule text must end with a period. Use ADD: <new rule text>, "
+    "EDIT 2: <replacement text>, AGREE 2: <exact existing rule text>, or "
+    "REMOVE 2: <exact existing rule text>. Angle brackets here mark placeholders and must be omitted. "
+    "ADD is unnumbered. For EDIT, AGREE, and REMOVE, use the original rule number. "
+    "If there is no operation to propose, output only NO_OP."
+)
+
+
+def parse_expel_output(raw, native_parse):
+    """Repair observed label wrappers, then let the native parser validate each line."""
+    operations = []
+    normalized_lines = []
+    for line in raw.splitlines():
+        match = re.fullmatch(
+            r"\s*<?(ADD|EDIT|AGREE|REMOVE)(?: +(\d+))?>?(?: +(\d+))?\s*:\s*(.*?)\s*",
+            line,
+        )
+        if not match:
+            continue
+        op, before, after, body = match.groups()
+        index = before or after
+        if op != "ADD" and (index is None or int(index) < 1 or (before and after)):
+            continue
+        body = re.sub(fr"</{op}>\s*$", "", body).strip()
+        normalized = f"{op}{' ' + index if op != 'ADD' else ''}: {body}"
+        normalized_lines.append(normalized)
+        operations.extend(native_parse(normalized))
+    return operations, {
+        "normalized_lines": normalized_lines, "native_operations": native_parse(raw),
+        "explicit_noop": raw.strip() == "NO_OP", "parsed_operations": len(operations),
+    }
+
+
 def critique_expel(ask, sources, active, next_id, successes, failure=None):
     native, templates, prompts = sources
     compare = failure is not None
@@ -366,12 +411,12 @@ def critique_expel(ask, sources, active, next_id, successes, failure=None):
     prompt += templates["CRITIQUE_SUMMARY_SUFFIX"]["full" if len(active) >= 20 else "not_full"]
     raw = ask(prompt, max_tokens=600, system=("You are an advanced reasoning agent that can add, edit or remove "
               "rules based on critiques of past trajectories. "
-              + prompts[f"SYSTEM_CRITIQUE_{mode}_INSTRUCTION"]))
-    operations = native["parse_rules"](raw)
+              + prompts[f"SYSTEM_CRITIQUE_{mode}_INSTRUCTION"] + "\n\n" + EXPEL_OUTPUT_FORMAT))
+    operations, parsing = parse_expel_output(raw, native["parse_rules"])
     tracked = RuleList(active, next_id)
     survivors = native["update_rules"](tracked, operations.copy(), list_full=len(active) >= 25)
     active = tracked.finish(survivors)
-    return active, tracked.next_id, tracked.changes, source_ids, operations, raw
+    return active, tracked.next_id, tracked.changes, source_ids, operations, raw, parsing
 
 
 def retrieve_expel(goal, group, active, examples):
@@ -393,10 +438,10 @@ def run_expel(pool, ask, ledger, seed):
     def critique(successes, failure=None):
         nonlocal active, next_id, update
         update += 1
-        active, next_id, changes, source_ids, operations, raw = critique_expel(
+        active, next_id, changes, source_ids, operations, raw, parsing = critique_expel(
             ask, sources, active, next_id, successes, failure)
         append_json(ledger.out / "rule_updates.jsonl", {"update_index": update, "source_trials": source_ids,
-                                                       "proposals": operations, "output": raw})
+                                                       "proposals": operations, "output": raw, "parsing": parsing})
         for kind, memory_id, values in changes:
             ledger.log(kind, memory_id, "insight_rule", update, source_ids, **values)
         print(f"ExpeL update {update} | {len(active)} rules | {len(changes)} changes", flush=True)

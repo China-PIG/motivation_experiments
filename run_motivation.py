@@ -8,7 +8,7 @@ from pathlib import Path
 import signal
 
 from motivation.api import ROLES, settings
-from motivation.protocol import Experiment, SYSTEMS, prepare_run_data
+from motivation.protocol import Experiment, SYSTEMS, freeze_screening_rule, prepare_run_data
 from motivation.report import generate
 from motivation.storage import Budget, BudgetStop, read, save
 from run_alfworld import ROOT, utc_now
@@ -132,6 +132,7 @@ def main(argv=None):
         if args.plan_only:
             try:
                 plan, _, _ = prepare_run_data(root, data, config, args.task_plan)
+                freeze_screening_rule(root, config)
             except (ImportError, OSError, ValueError) as exc:
                 parser.error(str(exc))
             counts = ", ".join(f"{stage}={len(plan[stage])}" for stage in ("bootstrap", "stream", "heldout"))

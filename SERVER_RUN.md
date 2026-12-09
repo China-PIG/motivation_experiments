@@ -127,25 +127,43 @@ source configs/maas.env.example
     --config configs/alfworld-maas-targeted.yaml \
     --task-plan plans/alfworld-targeted-seed42.json \
     --data "$ALFWORLD_DATA" \
-    --out runs/motivation-targeted-deepseek-seed42 --plan-only
+    --out runs/motivation-targeted-deepseek-phase2-seed42 --plan-only
 
-cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-deepseek-seed42/task_plan.json
+cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-deepseek-phase2-seed42/task_plan.json
 ```
 
 `cmp` 可确认运行目录中的清单与仓库版本完全一致。配置 MaaS 后，用同一运行目录继续。恢复时会复查所选文件的 SHA256。
 
 ```bash
 .venv/bin/python -u run_motivation.py \
-    --resume runs/motivation-targeted-deepseek-seed42 --budget-hours 12
+    --resume runs/motivation-targeted-deepseek-phase2-seed42 --budget-hours 12
 ```
 
-两个系统共用任务清单和任务顺序。清单在 API preflight 之前固定。报告保留所有观察到的结果，定向面板上的有害经验频率仅适用于该先导实验。
+两个系统共用任务清单和任务顺序。任务清单与筛选规则在 API preflight 之前固定。报告保留所有观察到的结果，定向面板上的有害经验频率仅适用于该先导实验。
+
+## 事后探索性分析与重放
+
+下方入口只读取原始实验归档，在独立目录生成 `report.md`、`report.json` 和冻结的 `replay_plan.json`。原始 ExpeL 输出及按新版格式重新解析得到的操作提议单独保存，离线解析结果不会应用到归档记忆。将 `--source` 指向实际归档位置。
+
+```bash
+.venv/bin/python replay_motivation_history.py \
+    --source runs/motivation-targeted-deepseek-seed42 \
+    --out runs/motivation-targeted-deepseek-seed42-posthoc
+```
+
+报告分别统计 Bootstrap 和 Stream 候选。每个达到“至少三个不同任务首次交付，至少两次首次失败”阈值的版本都可重放。来源轨迹集合与首次交付任务集合均相同的版本额外形成一个组。单条删除与整组删除分别估计。Remove-Random 必须在同次交付中找到同类别、近似长度且与目标互斥的等量块。找不到时保留 Original 和 Remove-Target，并标记随机对照不可用。整组效应不能分摊给组内单条经验。
+
+仅在准备好原运行的 MaaS 配置和预算后，给上面的命令增加 `--execute --data "$ALFWORLD_DATA" --budget-hours 12`。执行会重新验证数据和原始任务、模型、端点、环境版本及 logic 哈希，使用归档的初始观察、动作菜单、Prompt 布局和对应记忆快照。旧归档沿用原动作解析。重试执行同一命令会复用已经完成的配对和请求。效果为正、负或不确定的配对都保留。
+
+新正式实验使用上面的 `phase2` 运行目录。新版动作解析接受编号加完整合法命令，ExpeL 写入提示要求逐行输出原生操作格式。已观察到的 DeepSeek 尖括号标签只做语法归一化，原生解析器和规则更新仍负责执行。原始回复、原生解析、归一化后的提议和明确空操作均记录在 `expel/native_updates.jsonl`。
+
+`analysis/failure_diagnostics.json` 记录可重叠的观察标签，包括无效动作、重复动作、操作了不同类型的目标物体、未出现合法目标拿取动作就用尽搜索步数、全局步数耗尽及其他失败。重复和不同物体操作可能有合理用途。标签不用于判定失败由记忆引起。
 
 ## 协议与证据判定
 
 1. Bootstrap 用共享的无记忆任务轨迹分别建立两个 `M0`。ReasoningBank 提炼成功和失败轨迹并追加条目。ExpeL 收集成功示例，先做同一任务的成败对比，再做固定种子打乱的成功批次提炼。
 2. Stream 的每个任务使用更新前的快照。一次原生学习提交包含任务和重试、交付块、完整的更新后状态与原生事件。ExpeL 对成功或重试成功的任务保存示例，有成败轨迹时做比较，成功批次累积满八条后才做批次提炼。原生 `AGREE`、`REMOVE` 对应权重增减，规则仅在原生操作清退时记录删除。正文编辑产生新的内容版本。
-3. 筛选只使用 Stream 中新创建的正文版本，包含 Stream 中原生编辑得到的新版本。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。根据任务实际结果选历史重放任务，优先包含失败任务和可取得的成功任务。
+3. 筛选包含 Bootstrap 与 Stream 阶段的所有正文版本，包括原生编辑得到的新版本。筛选规则在运行前写入 `screening_rule.json`。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。根据任务实际结果选历史重放任务，优先包含失败任务和可取得的成功任务。
 4. 历史重放独立 reset，匹配原始初始观察和动作菜单。Original 重新执行。Remove-Target 从归档 Prompt 中只减掉指定文本块。Remove-Random 从当时交付的其他块里以固定种子选相同类别、长度介于目标 0.5–2 倍的块。无匹配时保留 Original 与 Remove-Target，并将随机对照记为 `unavailable`。比较组保留相同的 Prompt 设置、其他记忆和步数。`api.seed: auto` 会请求每步配对 seed，端点明确拒绝时 preflight 切换为无 seed。定向 DeepSeek 配置使用 `api.seed: off`。接受参数本身不能证明服务端实际遵守随机种子。
 5. 每个候选先在任务内对配对重放成功差取均值，再跨任务取均值。随机校正只使用完成三臂配对的样本。至少两个不同任务上目标删除同时优于 Original 和 Remove-Random，整体危害估计 `H` 为正，且两臂目标效应、匹配三臂内目标效应及随机校正效应的 95% 配对嵌套 bootstrap 描述性区间均下界大于零、宽度至多 1.0，才标记 `preliminary_harm`。否则根据完整性和效应方向记为 `inconclusive` 或 `no_positive_evidence`。小样本须按探索性解释。
 6. 回查具备初步危害证据的版本，分别记录首次和末次交付、关联失败、之后经过的任务、提炼轮次、内容编辑、移除及最终是否保留原版本。

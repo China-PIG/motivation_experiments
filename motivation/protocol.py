@@ -17,7 +17,7 @@ from run_alfworld import (EXPEL, RB, ROOT, UPSTREAM, action_from, action_prompt,
 
 from .api import MaaS, RejectedSeed
 from .dataset import require_logic
-from .memory import empty_bank, learn, lifecycle, retrieve, screen, version_key, without_bank, without_blocks
+from .memory import empty_bank, learn, lifecycle, retrieve, screen, screening_rule, version_key, without_bank, without_blocks
 from .replay import candidate_key, match_random, replay_plan, summarize_replay
 from .sampling import freeze_task_plan, load_locked_task_plan, task_plan as task_plan
 from .storage import checkpoints, digest, file_digest, read, save, seeded
@@ -77,6 +77,17 @@ def prepare_run_data(root, data, cfg, task_plan_path=None):
     return plan, train, unseen
 
 
+def freeze_screening_rule(root, cfg):
+    path = root / "screening_rule.json"
+    rule = screening_rule(cfg)
+    existing = read(path)
+    if existing is not None and existing != rule:
+        raise ValueError("The frozen screening rule changed")
+    if existing is None:
+        save(path, rule)
+    return rule
+
+
 def first_state(dataset, path):
     episode = EpisodeDataset(dataset)
     episode.game_files = [str(path)]
@@ -98,6 +109,7 @@ class Experiment:
     def __init__(self, root, cfg, data, budget, connection, task_plan_path=None):
         self.root, self.cfg, self.data, self.budget = root, cfg, data, budget
         self.task_plan_path = task_plan_path
+        self.legacy_actions = False
         self.api = MaaS(root, connection, cfg["api"], budget)
         self.host_hash = digest(connection[0])
 
@@ -131,9 +143,12 @@ class Experiment:
                 "expel_writer": {"temperature": temperature(0), "max_tokens": 600},
                 "reflection": {"temperature": temperature(0), "max_tokens": 160},
                 "thinking": self.cfg["api"].get("thinking"),
+                "action_parser": "numbered_commands_v2",
                 "seed_mode": self.cfg["api"]["seed"],
             },
         }
+        rule = freeze_screening_rule(self.root, self.cfg)
+        manifest["screening_rule"] = rule
         manifest["task_plan_sha256"] = digest(self.plan)
         previous = read(self.root / "manifest.json")
         if previous:
@@ -189,7 +204,8 @@ class Experiment:
         ask = self.api.scope(scope, "task_agent", pair_seed if self.use_seed else None)
         start = time.monotonic()
         trial = play(EpisodeDataset(dataset), self.data / task["path"], task["split"], attempt, ask,
-                     self.cfg["max_steps"], self.shots, get_memory, reflection, replay_of=replay)
+                     self.cfg["max_steps"], self.shots, get_memory, reflection, replay_of=replay,
+                     legacy_actions=self.legacy_actions)
         return {**trial, "trial_id": f"{scope}/{trial['trial_id']}", "retrieved_blocks": recalled,
                 "seed": pair_seed if self.use_seed else None, "active_seconds": time.monotonic() - start}
 
@@ -366,9 +382,12 @@ class Experiment:
         original = row["attempts"][0]
         blocks = original["memory_blocks"]
         seed = seeded(self.cfg["seed"], system, "replay", job["task"]["id"], job["repetition"])
-        removals = {"original": set(), "remove_target": {tuple(job["target"])}}
-        if job["random_control"] is not None:
-            removals["remove_random"] = {tuple(job["random_control"])}
+        removals = {"original": set(),
+                    "remove_target": set(map(tuple, job.get("target_members", [job["target"]])))}
+        control = job.get("random_members") if "target_members" in job else (
+            [job["random_control"]] if job["random_control"] is not None else None)
+        if control is not None:
+            removals["remove_random"] = set(map(tuple, control))
         order = list(removals)
         random.Random(seeded(seed, "arm_order")).shuffle(order)
         arms_dir = folder / "arms" / job["id"]
@@ -385,7 +404,7 @@ class Experiment:
                 save(arm_path, trial)
             arms[arm] = trial
         save(path, {**job, "arms": arms, "arm_order": order,
-                    "random_status": "available" if job["random_control"] else "unavailable"})
+                    "random_status": "available" if control is not None else "unavailable"})
         self.budget.flush()
 
     def replay(self, pool):

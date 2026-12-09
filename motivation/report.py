@@ -5,8 +5,9 @@ import csv
 import io
 from statistics import mean
 
+from .diagnostics import failed_trials, memory_reuse, origins, parsing_summary
 from .memory import lifecycle, screen, survival
-from .replay import ARMS, summarize_replay
+from .replay import ARMS, co_delivered_groups, summarize_replay
 from .storage import atomic_text, checkpoints, jsonl, read, save
 
 
@@ -17,7 +18,7 @@ ADAPTATION = [
     "ExpeL bootstrap follows the existing ALFWorld port: same-task success/failure comparisons, then seeded shuffled success batches of up to eight. The upstream offline implementation shuffles and balances its batches. In the stream the adapter compares same-task outcomes, then critiques chronological batches of eight and retains any unfinished batch.",
     "Prompts retain the full visible history and retrieved block text. These ports use the adapter's item limits and completion caps, with the context window supplied by the configured MaaS model.",
     "Retrieval and delivery record the adapter's returned blocks and visible model input. Delivery provides no direct evidence of rule following.",
-    "Only content versions created during the stream can enter screening. Selection and replay use first attempts. The experiment uses small, selected samples. Bootstrap intervals are descriptive, with a preset stability rule, and carry no significance claim.",
+    "Bootstrap and stream content versions can enter screening. Selection and replay use first attempts. The experiment uses small, selected samples. Bootstrap intervals are descriptive, with a preset stability rule, and carry no significance claim.",
     "Historical replay removes delivered blocks from archived prompt sections, preserving surviving block order and rule numbering. Held-out deletion removes exact content versions from the frozen final bank and reruns retrieval.",
 ]
 
@@ -64,6 +65,7 @@ def generate(root):
         for row in bootstrap for attempt in row["attempts"]
     ])
     summary, all_metrics, all_survival, replay_rows, cases, traces = {}, [], [], [], [], {}
+    diagnostics = {"bootstrap": failed_trials(bootstrap, cfg["max_steps"])}
     for system in cfg["systems"]:
         folder = root / system
         initial = checkpoints(folder / "bootstrap_updates")
@@ -72,6 +74,7 @@ def generate(root):
         screened = plan.get(system, {})
         candidates = screened.get("selected", [])
         eligible = screened.get("eligible", screen(versions, cfg["min_candidate_deliveries"]))
+        co_groups = co_delivered_groups(eligible)
         jobs = screened.get("jobs", [])
         replays = checkpoints(folder / "replay" / "groups")
         heldout = checkpoints(folder / "heldout" / "groups")
@@ -128,6 +131,7 @@ def generate(root):
         ])
         save(folder / "memory_lifecycles.json", versions)
         save(folder / "suspicious_memories.json", {
+            "candidate_origins": origins(eligible), "co_source_co_delivery_groups": co_groups,
             "screen_frozen": system in plan,
             "eligible": eligible, "selected": candidates,
             "status": ("screen_pending" if system not in plan else
@@ -144,11 +148,24 @@ def generate(root):
             "stream_updates": sum(len(row["updates"]) for row in stream),
             "memory_events": dict(Counter(e["event"] for e in events)), "screens_frozen": system in plan,
             "eligible_candidates": len(eligible), "selected_candidates": len(candidates),
+            "candidate_origins": origins(eligible), "co_source_co_delivery_groups": len(co_groups),
+            "memory_reuse": memory_reuse(versions),
+            "expel_parsing": parsing_summary([u for row in [*initial, *stream] for u in row["updates"]])
+            if system == "expel" else None,
             "preliminary_harm": len(survived), "same_version_survived": sum(i["active_at_end"] for i in survived),
             "validated_content_modified": sum(i["content_modified"] for i in survived),
             "validated_memory_ids_deleted": sum(i["memory_id_ever_deleted"] for i in survived),
             "heldout_random_control": bool(heldout_plan.get(system, {}).get("random_control")),
             "heldout": heldout_summary(heldout, heldout_plan.get(system, {}), len(registered.get("heldout", []))),
+        }
+        diagnostics[system] = {
+            "stream": failed_trials(stream, cfg["max_steps"]),
+            "heldout": {arm: failed_trials([{"task": g["task"], "attempts": [g["arms"][arm]]}
+                                            for g in heldout if arm in g["arms"]], cfg["max_steps"])
+                        for arm in ARMS},
+            "replay": {arm: failed_trials([{"task": g["task"], "attempts": [g["arms"][arm]]}
+                                           for g in replays if arm in g["arms"]], cfg["max_steps"])
+                       for arm in ARMS},
         }
         save(folder / "summary.json", summary[system])
         traces[system] = {"active": ([len(m0["contents"])] if m0 is not None else [])
@@ -158,6 +175,7 @@ def generate(root):
                           "deletions": [row["index"] for row in stream
                                         if any(e["event"] == "delete" for e in row["events"])]}
     analysis = root / "analysis"
+    save(analysis / "failure_diagnostics.json", diagnostics)
     csv_table(analysis / "harmful_memory_statistics.csv", all_metrics, [
         "system", "memory_id", "content_version", "status", "original_sr", "remove_target_sr", "remove_random_sr",
         "matched_original_sr", "matched_remove_target_sr", "matched_remove_random_sr",
@@ -227,8 +245,15 @@ def markdown(report, plots):
                   f"- Eligible suspicious versions {row['eligible_candidates']}, selected {row['selected_candidates']}, "
                   f"with preliminary harmful evidence {row['preliminary_harm']}, "
                   f"same-version survivors {row['same_version_survived']}.",
+                  f"- Eligible by origin · Bootstrap {row['candidate_origins']['bootstrap']} · "
+                  f"Stream {row['candidate_origins']['stream']} · {row['co_source_co_delivery_groups']} exact co-delivery groups.",
                   f"- Validated versions edited {row['validated_content_modified']}, "
                   f"validated memory IDs deleted by native updates {row['validated_memory_ids_deleted']}."]
+        parsing = row["expel_parsing"]
+        if parsing:
+            lines.append(f"- ExpeL rounds with parsed operations {parsing['with_operations']}/{parsing['rounds']}. "
+                         f"Empty-operation rate {percent(parsing['empty_operation_rate'])}. "
+                         f"Explicit no-op replies {parsing['explicit_noop']}.")
         if row["screens_frozen"] and not row["eligible_candidates"]:
             lines.append("- No memory version met the screening criteria.")
         if heldout["plan_frozen"] and not heldout["deletion_hypothesis"]:
@@ -254,6 +279,8 @@ def markdown(report, plots):
     else:
         lines.append("No selected memory has replay results.")
     lines += ["", "Per-task improvements, regressions and unchanged outcomes appear in [cases.json](analysis/cases.json).",
+              "Observable failure tags and their denominators appear in [failure_diagnostics.json](analysis/failure_diagnostics.json). "
+              "These overlapping tags do not attribute failures to memory.",
               "", "## Evidence and limitations", ""]
     if report["status"] != "complete":
         lines.append("This report covers the committed observations so far. Incomplete stages limit the inference.")

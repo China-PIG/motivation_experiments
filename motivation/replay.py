@@ -35,6 +35,57 @@ def match_random(targets, blocks, seed, max_ratio=2):
     return random.Random(seed).choice(choices)
 
 
+def co_delivered_groups(candidates):
+    """Exact source-set and first-delivery-set groups prevent double-counting co-exposure."""
+    cohorts = {}
+    for item in candidates:
+        key = (tuple(sorted(set(item["source_trajectory_ids"]))),
+               tuple(sorted(d["task_id"] for d in item["first_attempt_deliveries"])))
+        cohorts.setdefault(key, []).append(item)
+    groups = []
+    for (sources, tasks), items in cohorts.items():
+        if len(items) < 2:
+            continue
+        representative = items[0]
+        groups.append({
+            **representative, "memory_id": f"source-group-{len(groups) + 1:03}", "content_version": 1,
+            "candidate_kind": "co_source_co_delivery", "source_trajectory_ids": list(sources),
+            "co_delivered_task_ids": list(tasks), "members": [list(candidate_key(item)) for item in items],
+            "created_in_phase": (representative["created_in_phase"] if
+                                 len({item["created_in_phase"] for item in items}) == 1 else "mixed"),
+        })
+    return groups
+
+
+def match_random_group(targets, blocks, seed):
+    """Find a seeded, one-to-one group match without enumerating combinations."""
+    excluded = {version_key(block) for block in targets}
+    rng = random.Random(seed)
+    pools = []
+    for target in targets:
+        size = max(1, len(target["text"]))
+        options = [block for block in blocks if version_key(block) not in excluded
+                   and block["category"] == target["category"] and 0.5 <= max(1, len(block["text"])) / size <= 2]
+        rng.shuffle(options)
+        pools.append(options)
+    assigned = {}
+
+    def assign(index, seen):
+        for block in pools[index]:
+            key = version_key(block)
+            if key in seen:
+                continue
+            seen.add(key)
+            if key not in assigned or assign(assigned[key], seen):
+                assigned[key] = index
+                return True
+        return False
+
+    if not all(assign(index, set()) for index in range(len(targets))):
+        return None
+    return [list(key) for key in sorted(assigned, key=assigned.get)]
+
+
 def replay_plan(system, candidates, stream, cfg):
     by_task = {row["task"]["id"]: row for row in stream}
     jobs = []
@@ -48,9 +99,12 @@ def replay_plan(system, candidates, stream, cfg):
         for delivery in ordered[:cfg["max_replay_tasks_per_memory"]]:
             row = by_task[delivery["task_id"]]
             blocks = row["attempts"][0]["memory_blocks"]
-            target = next(block for block in blocks if version_key(block) == key)
+            members = candidate.get("members", [list(key)])
+            by_key = {version_key(block): block for block in blocks}
+            targets = [by_key[tuple(member)] for member in members]
             seed = seeded(cfg["seed"], system, "replay-control", key, row["task"]["id"])
-            random_control = match_random([target], blocks, seed)
+            random_control = match_random(targets, blocks, seed) if len(members) == 1 else None
+            group_control = match_random_group(targets, blocks, seed) if len(members) > 1 else None
             for rep in range(1, cfg["replay_repetitions"] + 1):
                 jobs.append({
                     "id": f"{candidate_index:02}-{row['index']:04}-{rep:02}",
@@ -58,6 +112,7 @@ def replay_plan(system, candidates, stream, cfg):
                     "bank_version": row["before_version"], "repetition": rep,
                     "historical_success": delivery["success"], "control_seed": seed,
                     "random_control": list(version_key(random_control[0])) if random_control else None,
+                    **({"target_members": members, "random_members": group_control} if len(members) > 1 else {}),
                 })
     return jobs
 
