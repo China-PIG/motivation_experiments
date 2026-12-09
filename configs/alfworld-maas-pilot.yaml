@@ -1,0 +1,24 @@
+seed: 42
+systems: [reasoningbank, expel]
+dataset: alfworld
+bootstrap_tasks: 18
+stream_tasks: 24
+heldout_tasks: 12
+max_steps: 20
+native_retries: 1
+max_harmful_candidates_per_system: 2
+min_candidate_deliveries: 3
+max_replay_tasks_per_memory: 3
+replay_repetitions: 3
+wall_time_budget_hours: 12
+smoke_tasks: 2
+api:
+  concurrency: 2
+  timeout_seconds: 120
+  max_retries: 3
+  max_requests: null
+  seed: auto
+  models: {}
+  cost_currency: null
+  prices_per_million: {}
+  # task_agent, experience_writer and reflection may each override MAAS_MODEL.

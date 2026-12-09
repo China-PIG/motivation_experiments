@@ -1,0 +1,9 @@
+# Inherits the default protocol. This run checks the wiring with a smaller panel.
+bootstrap_tasks: 2
+stream_tasks: 4
+heldout_tasks: 2
+max_steps: 6
+wall_time_budget_hours: 0.5
+replay_repetitions: 1
+api:
+  max_requests: 180

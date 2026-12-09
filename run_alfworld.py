@@ -197,31 +197,64 @@ def action_from(response, choices):
     return line.lower()
 
 
+AGENT_INSTRUCTION = (
+    "Solve the ALFWorld household task. Choose one admissible action per turn. "
+    "Reply with its number or exact command, on one line."
+)
+
+
+def action_prompt(context, step, choices):
+    menu = "\n".join(f"{i}. {action}" for i, action in enumerate(choices, 1))
+    return "\n\n".join(context + [f"Step {step + 1}. Admissible actions:\n{menu}"])
+
+
+def initial_state(env):
+    observations, info = env.reset()
+    return observations[0].strip(), sorted(set(info["admissible_commands"][0])), info
+
+
+def prompt_layout(initial, memory_blocks, static_examples, retry_note):
+    return {
+        "instruction": AGENT_INSTRUCTION, "initial_observation": initial,
+        "static_examples": [] if any(b["category"] == "example" for b in memory_blocks) else static_examples,
+        "include_advice": any(b["category"] != "example" for b in memory_blocks),
+        "retry_note": retry_note,
+    }
+
+
+def render_context(layout, memory_blocks):
+    demos = [item["text"] for item in memory_blocks if item["category"] == "example"]
+    examples = "\n\n".join(demos or layout["static_examples"])
+    context = [layout["instruction"], f"Examples:\n{examples}"]
+    if layout["include_advice"]:
+        advice = "\n\n".join(item["text"] for item in memory_blocks if item["category"] != "example")
+        context.append(f"Prior experience:\n{advice}")
+    if layout["retry_note"]:
+        context.append(f"Reflection from the previous attempt at this task:\n{layout['retry_note']}")
+    return context + [layout["initial_observation"]]
+
+
 def play(dataset, game, split, attempt, ask, max_steps, static_examples,
-         memory=lambda goal: [], retry_note=""):
+         memory=lambda goal: [], retry_note="", *, replay_of=None):
     dataset.game_files = [str(game)]
     env = dataset.init_env(batch_size=1)
     try:
-        observations, info = env.reset()
-        initial = observations[0].strip()
+        initial, initial_choices, info = initial_state(env)
         task = initial.rsplit("Your task is to:", 1)[-1].strip()
         memory_blocks = memory(task)
-        demo_texts = [item["text"] for item in memory_blocks if item["category"] == "example"]
-        examples = "\n\n".join(demo_texts or static_examples[task_group(game)])
-        advice = "\n\n".join(item["text"] for item in memory_blocks if item["category"] != "example")
-        context = ["Solve the ALFWorld household task. Choose one admissible action per turn. "
-                   "Reply with its number or exact command, on one line.", f"Examples:\n{examples}"]
-        if advice:
-            context.append(f"Prior experience:\n{advice}")
-        if retry_note:
-            context.append(f"Reflection from the previous attempt at this task:\n{retry_note}")
-        context.append(initial)
+        if replay_of is None:
+            layout = prompt_layout(initial, memory_blocks, static_examples[task_group(game)], retry_note)
+        else:
+            if (initial != replay_of["initial_observation"]
+                    or initial_choices != replay_of["initial_actions"]):
+                raise RuntimeError("Replay reset differs from the archived observation or initial actions")
+            layout = replay_of["prompt_layout"]
+        context = render_context(layout, memory_blocks)
         steps = []
         success = False
         for step in range(max_steps):
             choices = sorted(set(info["admissible_commands"][0]))
-            menu = "\n".join(f"{i}. {action}" for i, action in enumerate(choices, 1))
-            response = ask("\n\n".join(context + [f"Step {step + 1}. Admissible actions:\n{menu}"]), max_tokens=48)
+            response = ask(action_prompt(context, step, choices), max_tokens=48)
             action = action_from(response, choices)
             if action in choices:
                 observations, _, done, info = env.step([action])
@@ -230,13 +263,14 @@ def play(dataset, game, split, attempt, ask, max_steps, static_examples,
             else:
                 done = [False]
                 observation = "Invalid action. Choose one of the admissible actions."
-            steps.append({"action": action, "observation": observation})
+            steps.append({"action": action, "observation": observation, "admissible_actions": choices})
             context.append(f"> {action}\n{observation}")
             if success or done[0]:
                 break
         return {
             "trial_id": trial_id(split, game, attempt), "group": task_group(game),
             "task": task, "initial_observation": initial, "steps": steps, "success": success,
+            "initial_actions": initial_choices, "prompt_layout": layout,
             "memory_ids": [item["id"] for item in memory_blocks], "memory_blocks": memory_blocks,
         }
     finally:
@@ -249,8 +283,32 @@ def transcript(trial):
         "STATUS: SUCCESS" if trial["success"] else "STATUS: FAIL"])
 
 
+def reasoningbank_prompts():
+    return upstream(RB / "WebArena/prompts/memory_instruction.py", ("SUCCESSFUL_SI", "FAILED_SI"))
+
+
+def induce_reasoningbank(trial, ask, prompts, update, correct, include_status=True):
+    text = transcript(trial)
+    if not include_status:
+        text = text.rsplit("STATUS:", 1)[0]
+    system = prompts["SUCCESSFUL_SI" if correct else "FAILED_SI"].replace(
+        "web navigation", "ALFWorld household task execution").replace("product names", "object instance numbers")
+    raw = ask(f"**Query:** {trial['task']}\n\n**Trajectory:**\n{text}",
+              system=system, max_tokens=600, temperature=1.0)
+    # Keep the native WebArena implementation's blank-line split and append semantics.
+    return [
+        {"id": f"item-{update:05}-{index:02}", "category": "reasoning_item", "text": snippet}
+        for index, snippet in enumerate((part.strip() for part in raw.split("\n\n") if part.strip()), 1)
+    ]
+
+
+def retrieve_reasoningbank(goal, experiences):
+    matched = rank(goal, experiences, 1)
+    return matched[0]["items"] if matched else []
+
+
 def run_reasoningbank(pool, ask, ledger, feedback):
-    prompts = upstream(RB / "WebArena/prompts/memory_instruction.py", ("SUCCESSFUL_SI", "FAILED_SI"))
+    prompts = reasoningbank_prompts()
     experiences = []
     for update, trial in enumerate((trial for attempts in pool for trial in attempts), 1):
         text = transcript(trial)
@@ -261,33 +319,17 @@ def run_reasoningbank(pool, ask, ledger, feedback):
             if label not in {"SUCCESS", "FAILURE"}:
                 raise ValueError(f"Unparseable ReasoningBank judge output: {label!r}")
             correct = label == "SUCCESS"
-        system = prompts["SUCCESSFUL_SI" if correct else "FAILED_SI"].replace(
-            "web navigation", "ALFWorld household task execution").replace("product names", "object instance numbers")
-        if feedback == "judge":
-            text = text.rsplit("STATUS:", 1)[0]
-        raw = ask(f"**Query:** {trial['task']}\n\n**Trajectory:**\n{text}",
-                  system=system, max_tokens=600, temperature=1.0)
-        # Keep the native WebArena implementation's blank-line split and append semantics.
-        items = []
-        for snippet in raw.split("\n\n"):
-            if not snippet.strip():
-                continue
-            item = {"id": f"item-{update:05}-{len(items) + 1:02}", "category": "reasoning_item",
-                    "text": snippet.strip()}
-            items.append(item)
+        items = induce_reasoningbank(trial, ask, prompts, update, correct, feedback != "judge")
+        for item in items:
             ledger.log("create", item["id"], item["category"], update,
                        [trial["trial_id"]], after=item["text"])
         experiences.append({"task": trial["task"], "items": items})
         print(f"ReasoningBank update {update} | {len(items)} entries", flush=True)
 
-    def retrieve(goal, group):
-        matched = rank(goal, experiences, 1)
-        return matched[0]["items"] if matched else []
-
-    return retrieve
+    return lambda goal, group: retrieve_reasoningbank(goal, experiences)
 
 
-def run_expel(pool, ask, ledger, seed):
+def expel_sources():
     native = upstream(EXPEL / "agent/expel.py", ("parse_rules", "retrieve_rule_index",
                                                   "is_existing_rule", "update_rules"))
     # The two critique templates are concatenations of upstream constants.
@@ -296,6 +338,43 @@ def run_expel(pool, ask, ledger, seed):
         "human_critique_existing_rules_all_success_template", "human_critique_existing_rules_template"))
     prompts = upstream(EXPEL / "prompts/alfworld.py", (
         "SYSTEM_CRITIQUE_EXISTING_RULES_INSTRUCTION", "SYSTEM_CRITIQUE_ALL_SUCCESS_EXISTING_RULES_INSTRUCTION"))
+    return native, templates, prompts
+
+
+def critique_expel(ask, sources, active, next_id, successes, failure=None):
+    native, templates, prompts = sources
+    compare = failure is not None
+    key = "human_critique_existing_rules_template" if compare else "human_critique_existing_rules_all_success_template"
+    mode = "EXISTING_RULES" if compare else "ALL_SUCCESS_EXISTING_RULES"
+    rules = "\n".join(f"{i}. {value[0]}" for i, (_, value) in enumerate(active, 1)) or "1. "
+    source_ids = [trial["trial_id"] for trial in successes]
+    if compare:
+        source_ids.append(failure["trial_id"])
+    prompt = templates[key].format(instruction="", existing_rules=rules, task=successes[0]["task"],
+                                   success_history="\n\n".join(map(transcript, successes)),
+                                   fail_history=transcript(failure) if compare else "")
+    prompt += templates["CRITIQUE_SUMMARY_SUFFIX"]["full" if len(active) >= 20 else "not_full"]
+    raw = ask(prompt, max_tokens=600, system=("You are an advanced reasoning agent that can add, edit or remove "
+              "rules based on critiques of past trajectories. "
+              + prompts[f"SYSTEM_CRITIQUE_{mode}_INSTRUCTION"]))
+    operations = native["parse_rules"](raw)
+    tracked = RuleList(active, next_id)
+    survivors = native["update_rules"](tracked, operations.copy(), list_full=len(active) >= 25)
+    active = tracked.finish(survivors)
+    return active, tracked.next_id, tracked.changes, source_ids, operations, raw
+
+
+def retrieve_expel(goal, group, active, examples):
+    rules = [{"id": memory_id, "category": "insight_rule", "text": f"{i}. {value[0]}"}
+             for i, (memory_id, value) in enumerate(active, 1)]
+    eligible = [item for item in examples if item["group"] == group and item["task"] != goal]
+    demos = [{"id": item["id"], "category": item["category"], "text": item["text"]}
+             for item in rank(goal, eligible, 2)]
+    return rules + demos
+
+
+def run_expel(pool, ask, ledger, seed):
+    sources = expel_sources()
     active = []
     next_id = 1
     update = 0
@@ -304,30 +383,13 @@ def run_expel(pool, ask, ledger, seed):
     def critique(successes, failure=None):
         nonlocal active, next_id, update
         update += 1
-        compare = failure is not None
-        key = "human_critique_existing_rules_template" if compare else "human_critique_existing_rules_all_success_template"
-        mode = "EXISTING_RULES" if compare else "ALL_SUCCESS_EXISTING_RULES"
-        rules = "\n".join(f"{i}. {value[0]}" for i, (_, value) in enumerate(active, 1)) or "1. "
-        source_ids = [trial["trial_id"] for trial in successes]
-        if compare:
-            source_ids.append(failure["trial_id"])
-        prompt = templates[key].format(instruction="", existing_rules=rules, task=successes[0]["task"],
-                                       success_history="\n\n".join(map(transcript, successes)),
-                                       fail_history=transcript(failure) if compare else "")
-        prompt += templates["CRITIQUE_SUMMARY_SUFFIX"]["full" if len(active) >= 20 else "not_full"]
-        raw = ask(prompt, max_tokens=600, system=("You are an advanced reasoning agent that can add, edit or remove "
-                  "rules based on critiques of past trajectories. "
-                  + prompts[f"SYSTEM_CRITIQUE_{mode}_INSTRUCTION"]))
-        operations = native["parse_rules"](raw)
+        active, next_id, changes, source_ids, operations, raw = critique_expel(
+            ask, sources, active, next_id, successes, failure)
         append_json(ledger.out / "rule_updates.jsonl", {"update_index": update, "source_trials": source_ids,
                                                        "proposals": operations, "output": raw})
-        tracked = RuleList(active, next_id)
-        survivors = native["update_rules"](tracked, operations, list_full=len(active) >= 25)
-        active = tracked.finish(survivors)
-        next_id = tracked.next_id
-        for kind, memory_id, values in tracked.changes:
+        for kind, memory_id, values in changes:
             ledger.log(kind, memory_id, "insight_rule", update, source_ids, **values)
-        print(f"ExpeL update {update} | {len(active)} rules | {len(tracked.changes)} changes", flush=True)
+        print(f"ExpeL update {update} | {len(active)} rules | {len(changes)} changes", flush=True)
 
     for attempts in pool:
         success = next((trial for trial in attempts if trial["success"]), None)
@@ -353,15 +415,7 @@ def run_expel(pool, ask, ledger, seed):
     for start in range(0, len(order), 8):
         critique(order[start:start + 8])
 
-    def retrieve(goal, group):
-        rules = [{"id": memory_id, "category": "insight_rule", "text": f"{i}. {value[0]}"}
-                 for i, (memory_id, value) in enumerate(active, 1)]
-        eligible = [item for item in examples if item["group"] == group and item["task"] != goal]
-        demos = [{"id": item["id"], "category": item["category"], "text": item["text"]}
-                 for item in rank(goal, eligible, 2)]
-        return rules + demos
-
-    return retrieve
+    return lambda goal, group: retrieve_expel(goal, group, active, examples)
 
 
 def main():

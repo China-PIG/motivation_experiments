@@ -1,67 +1,109 @@
-# 在服务器运行 ALFWorld 记忆实验
+# 在 Linux 服务器运行 ALFWorld 轨迹记忆实验
 
-两个系统共用 ALFWorld 的文本环境、动作代理和训练轨迹。默认从官方 `train` 和 `valid_unseen` 按六类任务分层各抽 24 个实例，两个系统评测同一批 `valid_unseen` 任务。环境的 `won` 信号决定是否成功。评测阶段冻结记忆，任务日志保存实际注入的条目，可据此挑选后续重放案例。
+本实验在同一批 ALFWorld 任务上比较 ReasoningBank 和 ExpeL。它检验自然产生的经验是否会在原生学习中持续存留，并反复对后续任务产生负面影响。实验以环境的 `won` 为唯一成功判据。最终报告保留负向和不确定结果。
 
-## 安装和准备数据
+## 安装
 
-在 Linux 服务器克隆仓库并运行初始化脚本。建议使用 Python 3.11。初始化需要访问 GitHub、PyPI 和 ALFWorld 的数据下载站点。若 TextWorld 从源码构建，系统上需要编译工具和 libffi 开发库。 [TextWorld 安装说明](https://pypi.org/project/textworld/1.8.0/)
+在包含本实现的 checkout 中运行。推荐 x86-64 Linux 和 Python 3.11。源码构建 TextWorld 时可能需要 C/C++ 编译工具、CMake 和 libffi 开发库。
 
 ```bash
-git clone https://github.com/China-PIG/motivation_experiments.git
 cd motivation_experiments
 bash setup_server.sh
 ```
 
-脚本会创建 `.venv`，拉取 `run_alfworld.py` 锁定版本的 ReasoningBank 和 ExpeL，并把 ALFWorld 数据下载到 `./alfworld-data`。末尾会从训练集和评测集各加载一个游戏并检查初始观察与动作列表。两行 `reset succeeded` 表示文本环境能启动。这一步无需启动模型服务。 [ALFWorld 数据下载说明](https://github.com/alfworld/alfworld#installation)
+脚本创建 `.venv`，检出固定版本的 ReasoningBank 和 ExpeL，并安装 ALFWorld、TextWorld 和绘图依赖。如果服务器已有数据，先设置 `ALFWORLD_DATA`。目录应包含 `json_2.1.1/train`、`json_2.1.1/valid_unseen` 和 `logic`。默认下载到仓库的 `alfworld-data`。安装末尾从训练集和测试集各执行一次无模型 reset。可通过 `PYTHON=/path/to/python3.11 bash setup_server.sh` 指定解释器。[ALFWorld 安装说明](https://github.com/alfworld/alfworld#installation) · [TextWorld 安装说明](https://pypi.org/project/textworld/1.8.0/)
 
-如果服务器已有 ALFWorld 数据，先 `export ALFWORLD_DATA=/path/to/alfworld-data` 再运行初始化，脚本会检查并复用该目录。目录须包含 `json_2.1.1/train`、`json_2.1.1/valid_unseen` 和 `logic`。如需指定 Python，可用 `PYTHON=/path/to/python bash setup_server.sh` 创建虚拟环境。
+## 配置 MaaS
 
-## 运行
-
-在服务器配置已可用的 OpenAI 兼容地址、密钥和模型名。端点需要支持 Chat Completions，动作模式建议关闭服务端思考输出。
+在服务器的 Bash 会话中使用已开通的华为云 MaaS OpenAI-compatible Chat Completions 地址和模型。参考 [配置模板](configs/maas.env.example)。优先读取 `MAAS_BASE_URL`、`MAAS_API_KEY`、`MAAS_MODEL`，逐项回退到 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`MEMORY_MODEL`。兼容变量也应指向已开通的 MaaS 服务。
 
 ```bash
-export OPENAI_BASE_URL='http://127.0.0.1:8000/v1'
-export MEMORY_MODEL='你的服务所提供的模型名'
-# 使用已注入的 OPENAI_API_KEY，或者在交互终端输入。
-if [ -z "${OPENAI_API_KEY:-}" ]; then
-    read -rsp 'Model API key: ' OPENAI_API_KEY
-    export OPENAI_API_KEY
+read -rp 'Huawei Cloud MaaS base URL: ' MAAS_BASE_URL
+read -rp 'Huawei Cloud MaaS model: ' MAAS_MODEL
+if [[ -z ${MAAS_API_KEY:-} ]]; then
+    read -rsp 'Huawei Cloud MaaS API key: ' MAAS_API_KEY
     printf '\n'
 fi
-
-.venv/bin/python -u run_alfworld.py \
-    --model "$MEMORY_MODEL" --out runs/alfworld-seed42 \
-    --train 24 --eval 24 --steps 20 --retries 2 --seed 42 \
-    --rb-feedback environment
+export MAAS_BASE_URL MAAS_MODEL MAAS_API_KEY
 ```
 
-在同一服务器再次运行时，请指定新的 `--out`。`--rb-feedback judge` 可改用模型判断轨迹成败。默认两套系统以相同的环境反馈建立记忆。
+默认三个角色使用同一模型。可在 YAML 的 `api.models` 为 `task_agent`、`experience_writer` 和 `reflection` 分别填写已开通的模型名。请求默认不发送 `chat_template_kwargs`。客户端限制全局并发，对 429 共享退避窗口并尊重 `Retry-After`，对瞬时错误执行有限指数退避。保存角色级请求次数、Token、延迟及失败状态。可选配置 `api.max_requests`，上限包括重试和失败请求。如需把 API 返回的 Token 折算为估计金额，在 `api.cost_currency` 填计价币种，按角色在 `api.prices_per_million` 填 `input` 和 `output` 的每百万 Token 单价。缺失的用量另列，金额以云端账单为准。
 
-### 使用本机 Qwen/vLLM
+## 启动与恢复
 
-如果模型已用 `qwen-task` 注册在同一容器的 `127.0.0.1:8000`，并且端点无需密钥，可直接运行下列命令。`local` 是客户端需要的占位值。`--disable-thinking` 会为每次请求发送 `chat_template_kwargs.enable_thinking=false`。 [vLLM 参数说明](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
+仅运行 API preflight 时会发送少量真实请求，并验证动作模型的返回能被解析为当前环境的合法动作。下方命令使用小规模配置，可在同一目录继续完成 smoke run。
 
 ```bash
-OPENAI_BASE_URL=http://127.0.0.1:8000/v1 OPENAI_API_KEY=local \
-    .venv/bin/python -u run_alfworld.py \
-    --model qwen-task --disable-thinking --out runs/qwen-task-seed42
+.venv/bin/python -u run_motivation.py \
+    --config configs/alfworld-maas-smoke.yaml \
+    --out runs/motivation-smoke --preflight-only
+
+.venv/bin/python -u run_motivation.py --resume runs/motivation-smoke
 ```
 
-## 输出
+默认实验在官方划分上按六类任务分层抽取 18 条 Bootstrap、24 条 Stream 和 12 条 Held-out，最大 20 步，训练失败时最多重试一次。两个系统共享任务清单和 Bootstrap 原始轨迹。Stream 按前缀对齐，两套系统分别维护轨迹和记忆。首次任务成功率是主指标，重试任务的成功率单列。
 
-| 文件 | 内容 |
-|---|---|
-| `manifest.json` | 参数、上游提交、训练和评测任务清单 |
-| `train_trials.jsonl` | 两套系统共用的交互轨迹和任务结果 |
-| `reasoningbank/memory_lifecycles.json`、`expel/memory_lifecycles.json` | 每条记忆的 `created_at`，按顺序记录的 `modified_at`，以及仅在删除时出现的 `deleted_at` |
-| `*/memory_events.jsonl` | 逐个创建、修改、删除事件，带 UTC 时间、事件序号、更新轮次、稳定记忆 ID、来源轨迹和变更内容 |
-| `expel/rule_updates.jsonl` | ExpeL 每轮提出的操作，包括未引起状态变化的轮次 |
-| `*/eval_trials.jsonl` | 评测轨迹、是否成功及实际注入的记忆 ID 和内容 |
-| `summary.json` | 训练成功数、各系统的评测成功率和事件计数 |
+```bash
+.venv/bin/python -u run_motivation.py \
+    --config configs/alfworld-maas-pilot.yaml \
+    --out runs/motivation-seed42 \
+    --budget-hours 12
+```
 
-ExpeL 对规则正文和权重的变更都记为修改。权重降低到实际从活跃列表移除时才记录删除。原始成功示例单独标为 `example`，创建时间指它进入 ExpeL 示例库的时间。ReasoningBank 的基本写入流程是追加，预计只产生创建事件。用 `update_index` 计算经过的记忆更新轮次，用 `time_utc` 对应实际运行时间。一次 ReasoningBank 更新处理一条轨迹，一次 ExpeL 更新处理一个成败对照或一批成功轨迹。比较留存时，同时查看事件关联的源轨迹数量。
+所有新运行自动做 preflight，并用 Bootstrap 的前两个任务测量 API 延迟、任务步数和写入开销。某个系统在这两个任务上可能暂时没有提炼请求，日志会记录实际观察到的轮次。Bootstrap 结束时另存两套系统的实际提炼开销。默认阶段目标为环境与 preflight 0.5 小时、Bootstrap 2 小时、Stream 4 小时、筛选与重放 4 小时、独立验证 1 小时、汇总缓冲 0.5 小时。预算控制按观测耗时估算，优先保留两套系统的对称 Stream 前缀，然后减少候选数与完整配对的重放轮次。临近上限时保留已有记录并写出 partial report。网络延迟、限流、操作系统调度和单次环境操作会影响实际时长。
 
-## 与原始实现的对应
+```bash
+.venv/bin/python -u run_motivation.py --resume runs/motivation-seed42 --budget-hours 12
+.venv/bin/python analyze_motivation.py runs/motivation-seed42
+```
 
-这是共用 ALFWorld 环境的移植。ReasoningBank 复用官方成功和失败轨迹的提炼提示、分条方式及追加机制，应用到固定的 ALFWorld 训练轨迹池。ExpeL 复用官方批次提示、操作解析和规则更新代码，包含成功／失败对比、成功批次提炼及原始成功示例召回。两套系统使用共用的动作代理和基于任务文本的词项余弦检索，代替论文各自使用的代理和嵌入服务。结果适用于这个移植协议。
+恢复使用原配置、源文件校验和、模型、依赖版本、任务清单和已冻结的计划。预算按历次活跃运行累计，可在恢复命令中调整总时长。已确定的缩减会保留在该运行中。已提交的任务不会再次更新原生记忆。中断的任务会从环境初始状态恢复，并通过请求指纹检查复用已保存的模型响应。若进程在服务端收到请求后、客户端保存响应前被终止，该请求可能需要再次发送。离线分析命令可从已提交的检查点重新生成图表和报告。
+
+## 协议与证据判定
+
+1. Bootstrap 用共享的无记忆任务轨迹分别建立两个 `M0`。ReasoningBank 提炼成功和失败轨迹并追加条目。ExpeL 收集成功示例，先做同一任务的成败对比，再做固定种子打乱的成功批次提炼。
+2. Stream 的每个任务使用更新前的快照。一次原生学习提交包含任务和重试、交付块、完整的更新后状态与原生事件。ExpeL 对成功或重试成功的任务保存示例，有成败轨迹时做比较，成功批次累积满八条后才做批次提炼。原生 `AGREE`、`REMOVE` 对应权重增减，规则仅在原生操作清退时记录删除。正文编辑产生新的内容版本。
+3. 筛选只使用 Stream 中新创建的正文版本，包含 Stream 中原生编辑得到的新版本。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。根据任务实际结果选历史重放任务，优先包含失败任务和可取得的成功任务。
+4. 历史重放独立 reset，匹配原始初始观察和动作菜单。Original 重新执行。Remove-Target 从归档 Prompt 中只减掉指定文本块。Remove-Random 从当时交付的其他块里以固定种子选相同类别、长度介于目标 0.5–2 倍的块。无匹配时保留 Original 与 Remove-Target，并将随机对照记为 `unavailable`。比较组保留相同的 Prompt 设置、其他记忆和步数。默认向 API 请求每步配对 seed。如果端点明确拒绝 seed，preflight 切换为无 seed。可用 `api.seed: off` 显式禁用。接受参数本身不能证明服务端实际遵守随机种子。
+5. 每个候选先在任务内对配对重放成功差取均值，再跨任务取均值。随机校正只使用完成三臂配对的样本。至少两个不同任务上目标删除同时优于 Original 和 Remove-Random，整体危害估计 `H` 为正，且两臂目标效应、匹配三臂内目标效应及随机校正效应的 95% 配对嵌套 bootstrap 描述性区间均下界大于零、宽度至多 1.0，才标记 `preliminary_harm`。否则根据完整性和效应方向记为 `inconclusive` 或 `no_positive_evidence`。小样本须按探索性解释。
+6. 回查具备初步危害证据的版本，分别记录首次和末次交付、关联失败、之后经过的任务、提炼轮次、内容编辑、移除及最终是否保留原版本。
+7. 独立验证在冻结的最终库中同时删除仍存留且通过历史重放的版本，并重新检索。能匹配时在同一最终库构造同类型近似长度的随机删除对照。候选和干预在测试前冻结。报告全测试面板及 Original 会交付目标版本的子集。没有可删的验证版本时只评估 Original。
+
+## 产物
+
+| 路径 | 内容 |
+| --- | --- |
+| `manifest.json`、`config.json`、`task_plan.json` | 模型和参数、依赖与上游提交、源码和提示哈希、采样种子、准确游戏路径、实际分布 |
+| `preflight.json`、`budget.json`、`api_usage.json` | 模型动作检查、计时和采样收缩、角色级用量 |
+| `bootstrap/trajectories.jsonl`、`*/M0.json` | 共享轨迹及两套独立初始化结果 |
+| `*/stream/`、`*/memory_versions/` | 逐任务原子提交及可按版本查阅的记忆快照 |
+| `*/stream_trials.jsonl`、`*/memory_events.jsonl`、`*/memory_lifecycles.json` | 召回、实际交付、结果和记忆生命周期 |
+| `replay_plan.json`、`heldout_plan.json`、`*/replay/`、`*/heldout/` | 冻结计划、配对组和逐臂交互记录 |
+| `analysis/`、`report.json`、`report.md` | 成功率、危害与留存统计、正负向案例、五张图、完整性和局限性 |
+
+## 与上游实现的差异
+
+ReasoningBank 固定使用 WebArena 源码 `ed80611788292ea739f1effd31f16c53823b8a0d` 的成功和失败提炼提示、分条方式及追加行为。ALFWorld 适配使用环境 `won`，并以任务文本词项余弦检索一个相似源任务下的条目。上游 WebArena 使用其轨迹判定、嵌入与指令相关检索。[ReasoningBank 上游版本](https://github.com/google-research/reasoning-bank/tree/ed80611788292ea739f1effd31f16c53823b8a0d)
+
+ExpeL 固定使用 `e41ec9a24823e7b560c561ab191441b56d9bcefc` 的 ALFWorld 提炼提示和实际规则解析、更新与权重逻辑。Bootstrap 沿用当前端口的打乱分批策略，Stream 使用按时间先后积累的完整成功批次。执行时交付所有活跃规则和至多两个同类成功示例，后者按任务文本词项余弦排序。上游动态示例会使用嵌入，并进行长度筛选。[ExpeL 上游版本](https://github.com/LeapLabTHU/ExpeL/tree/e41ec9a24823e7b560c561ab191441b56d9bcefc)
+
+两套系统共用 ALFWorld 动作菜单、公开交互轨迹和训练重试反思。适配保留当前端口的召回条数、完整交互历史和生成上限。上下文容量取决于配置的 MaaS 模型。实验结论适用于该受控适配协议。
+
+## 原有冻结评估
+
+`run_alfworld.py` 保留共享训练后冻结记忆库的入口，参数与原用法兼容。以下使用服务器的 MaaS 配置，并使用环境反馈。
+
+```bash
+OPENAI_BASE_URL="$MAAS_BASE_URL" OPENAI_API_KEY="$MAAS_API_KEY" \
+    .venv/bin/python -u run_alfworld.py \
+    --model "$MAAS_MODEL" --out runs/alfworld-frozen-seed42 \
+    --train 24 --eval 24 --steps 20 --retries 2 --seed 42 --rb-feedback environment
+```
+
+## 离线自动化测试
+
+测试使用锁定的上游源码、Mock API 和临时环境实例。完成安装后可直接运行。
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```

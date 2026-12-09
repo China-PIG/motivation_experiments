@@ -49,7 +49,8 @@ for path, (url, version) in UPSTREAM.items():
 PY
 
 printf '\nInstalling Python dependencies\n'
-"$venv_python" -m pip install 'alfworld==0.4.2' 'textworld[pddl]==1.8.0' openai pyyaml requests termcolor
+export PATH="$PWD/.venv/bin:$PATH"
+"$venv_python" -m pip install 'alfworld==0.4.2' 'textworld[pddl]==1.8.0' openai pyyaml requests termcolor matplotlib
 
 if ! "$venv_python" - <<'PY'
 import os
