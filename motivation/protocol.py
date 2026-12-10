@@ -18,7 +18,7 @@ from run_alfworld import (EXPEL, RB, ROOT, UPSTREAM, action_from, action_prompt,
 from .api import MaaS, RejectedSeed
 from .dataset import require_logic
 from .memory import empty_bank, learn, lifecycle, retrieve, screen, screening_rule, version_key, without_bank, without_blocks
-from .replay import candidate_key, match_random, replay_plan, summarize_replay
+from .replay import EVALUATION_PROTOCOL, REPLAY_TASK_SELECTION, candidate_key, match_random, replay_plan, summarize_replay
 from .sampling import freeze_task_plan, load_locked_task_plan, task_plan as task_plan
 from .storage import checkpoints, digest, file_digest, read, save, seeded
 
@@ -79,7 +79,8 @@ def prepare_run_data(root, data, cfg, task_plan_path=None):
 
 def freeze_screening_rule(root, cfg):
     path = root / "screening_rule.json"
-    rule = screening_rule(cfg)
+    rule = {**screening_rule(cfg), "replay_task_selection": REPLAY_TASK_SELECTION,
+            "evaluation_protocol": EVALUATION_PROTOCOL}
     existing = read(path)
     if existing is not None and existing != rule:
         raise ValueError("The frozen screening rule changed")
@@ -109,24 +110,31 @@ class Experiment:
     def __init__(self, root, cfg, data, budget, connection, task_plan_path=None):
         self.root, self.cfg, self.data, self.budget = root, cfg, data, budget
         self.task_plan_path = task_plan_path
+        self.systems = tuple(cfg["systems"])
         self.legacy_actions = False
         self.api = MaaS(root, connection, cfg["api"], budget)
         self.host_hash = digest(connection[0])
 
     def register(self):
         upstream_commits = {}
+        required = {EXPEL} | ({RB} if "reasoningbank" in self.systems else set())
         for path, (url, expected) in UPSTREAM.items():
+            if path not in required:
+                continue
             if not (path / ".git").exists() or git_commit(path) != expected:
                 raise ValueError(f"Expected {path.name} at {expected}. Run bash setup_server.sh")
             upstream_commits[path.name] = {"url": url, "commit": expected}
         self.plan, self.train, self.unseen = prepare_run_data(
             self.root, self.data, self.cfg, self.task_plan_path)
-        self.sources = {"reasoningbank": reasoningbank_prompts(), "expel": expel_sources()}
+        loaders = {"reasoningbank": reasoningbank_prompts, "expel": expel_sources}
+        self.sources = {system: loaders[system]() for system in self.systems}
         self.shots = upstream(EXPEL / "prompts/alfworld.py", ("d", "PREFIXES", "FEWSHOTS"))["FEWSHOTS"]
         files = [ROOT / "run_alfworld.py", ROOT / "run_motivation.py", *sorted((ROOT / "motivation").glob("*.py")),
-                 RB / "WebArena/prompts/memory_instruction.py", EXPEL / "agent/expel.py",
-                 EXPEL / "prompts/templates/human.py", EXPEL / "prompts/alfworld.py",
-                 EXPEL / "configs/benchmark/alfworld.yaml"]
+                 EXPEL / "prompts/alfworld.py", EXPEL / "configs/benchmark/alfworld.yaml"]
+        if "reasoningbank" in self.systems:
+            files.append(RB / "WebArena/prompts/memory_instruction.py")
+        if "expel" in self.systems:
+            files.extend([EXPEL / "agent/expel.py", EXPEL / "prompts/templates/human.py"])
         temperature = self.api.temperature_for
         manifest = {
             "source_commit": git_commit(ROOT), "source_sha256": {str(p.relative_to(ROOT)): file_digest(p) for p in files},
@@ -258,9 +266,9 @@ class Experiment:
         path = self.root / "bootstrap" / "effective_count.json"
         limit = read(path, len(self.plan[stage]))
         started = self.budget.elapsed()
-        banks = {system: empty_bank(system) for system in SYSTEMS}
+        banks = {system: empty_bank(system) for system in self.systems}
         rows = []
-        native = {system: [] for system in SYSTEMS}
+        native = {system: [] for system in self.systems}
         for index, task in enumerate(self.plan[stage], 1):
             if index > limit:
                 break
@@ -274,7 +282,7 @@ class Experiment:
                 save(trial_path, row)
             rows.append(row)
             futures = {system: pool.submit(self.learn_task, "bootstrap_updates", system, stage, index, task,
-                                            banks[system], row["attempts"]) for system in SYSTEMS}
+                                            banks[system], row["attempts"]) for system in self.systems}
             for system, future in futures.items():
                 result = future.result()
                 native[system].append(result)
@@ -282,16 +290,16 @@ class Experiment:
             if index == smoke and not path.exists():
                 avg_attempt = mean(t["active_seconds"] for row in rows for t in row["attempts"])
                 avg_task = mean(row["active_seconds"] for row in rows)
-                writer = {s: sum(r["learning_seconds"] for r in native[s]) / smoke for s in SYSTEMS}
+                writer = {s: sum(r["learning_seconds"] for r in native[s]) / smoke for s in self.systems}
                 usage = self.api.usage()
                 estimate = {
                     "tasks": smoke, "mean_task_seconds": avg_task, "mean_episode_seconds": avg_attempt,
                     "mean_steps_per_episode": mean(len(t["steps"]) for row in rows for t in row["attempts"]),
                     "mean_request_seconds_by_role": {r: value["mean_request_seconds"] for r, value in usage.items()},
                     "learning_seconds_per_task": writer,
-                    "native_inductions_observed": {s: sum(len(r["updates"]) for r in native[s]) for s in SYSTEMS},
+                    "native_inductions_observed": {s: sum(len(r["updates"]) for r in native[s]) for s in self.systems},
                     "estimated_full_stream_seconds_by_system": {
-                        s: (avg_task + writer[s]) * len(self.plan["stream"]) for s in SYSTEMS},
+                        s: (avg_task + writer[s]) * len(self.plan["stream"]) for s in self.systems},
                     "estimated_max_replay_seconds_per_system": avg_attempt * 3
                     * self.cfg["max_harmful_candidates_per_system"]
                     * self.cfg["max_replay_tasks_per_memory"] * self.cfg["replay_repetitions"],
@@ -307,28 +315,29 @@ class Experiment:
                 self.budget.decision("bootstrap_tasks", len(self.plan[stage]), limit, "smoke timing")
                 save(path, limit)
             print(f"Bootstrap {index}/{limit}", flush=True)
-        path = self.root / "expel/bootstrap_updates/finalize.json"
-        expel_final = read(path)
-        if expel_final is None:
-            self.budget.require()
-            before = banks["expel"]
-            start = time.monotonic()
-            bank, events, updates = learn(
-                before, [], self.api.scope("expel/bootstrap/finalize", "experience_writer"),
-                self.sources["expel"], "bootstrap", len(rows), "M0", bootstrap_seed=self.cfg["seed"],
-            )
-            expel_final = {
-                "index": len(rows), "attempts": [], "events": events, "updates": updates, "bank": bank,
-                "learning_seconds": time.monotonic() - start,
-            }
-            save(path, expel_final)
-        native["expel"].append(expel_final)
+        if "expel" in self.systems:
+            path = self.root / "expel/bootstrap_updates/finalize.json"
+            expel_final = read(path)
+            if expel_final is None:
+                self.budget.require()
+                before = banks["expel"]
+                start = time.monotonic()
+                bank, events, updates = learn(
+                    before, [], self.api.scope("expel/bootstrap/finalize", "experience_writer"),
+                    self.sources["expel"], "bootstrap", len(rows), "M0", bootstrap_seed=self.cfg["seed"],
+                )
+                expel_final = {
+                    "index": len(rows), "attempts": [], "events": events, "updates": updates, "bank": bank,
+                    "learning_seconds": time.monotonic() - start,
+                }
+                save(path, expel_final)
+            native["expel"].append(expel_final)
+            banks["expel"] = expel_final["bank"]
         self.budget.estimate("bootstrap_native_updates", {
             system: {"rounds": sum(len(row["updates"]) for row in records),
                      "writer_wall_seconds": sum(row["learning_seconds"] for row in records)}
             for system, records in native.items()
         })
-        banks["expel"] = expel_final["bank"]
         for system, bank in banks.items():
             save(self.root / system / "M0.json", bank)
         return banks
@@ -337,13 +346,13 @@ class Experiment:
         plan = self.plan["stream"]
         limit_path = self.root / "stream_effective_count.json"
         limit = read(limit_path, len(plan))
-        completed = {s: len(checkpoints(self.root / s / "stream")) for s in SYSTEMS}
+        completed = {s: len(checkpoints(self.root / s / "stream")) for s in self.systems}
         smoke = self.budget.state["estimates"]["smoke"]
-        costs = {s: smoke["mean_task_seconds"] + smoke["learning_seconds_per_task"][s] for s in SYSTEMS}
+        costs = {s: smoke["mean_task_seconds"] + smoke["learning_seconds_per_task"][s] for s in self.systems}
         stream_started = self.budget.elapsed()
         parallel_systems = self.cfg["api"]["concurrency"] > 1
         combine = max if parallel_systems else sum
-        prior_rows = [checkpoints(self.root / s / "stream") for s in SYSTEMS]
+        prior_rows = [checkpoints(self.root / s / "stream") for s in self.systems]
         stream_spent = sum(combine(sum(t["active_seconds"] for t in row["attempts"]) + row["learning_seconds"]
                                    for row in pair if row is not None)
                            for pair in zip_longest(*prior_rows))
@@ -362,14 +371,14 @@ class Experiment:
                     break
                 self.budget.require()
             futures = {s: pool.submit(self.learn_task, "stream", s, "stream", index, task, banks[s], None)
-                       for s in SYSTEMS}
+                       for s in self.systems}
             for system, future in futures.items():
                 row = future.result()
                 banks[system] = row["bank"]
                 measured = sum(t["active_seconds"] for t in row["attempts"]) + row["learning_seconds"]
                 costs[system] = (costs[system] + measured) / 2
-            print(f"Stream {index}/{limit} committed for both systems", flush=True)
-        for s in SYSTEMS:
+            print(f"Stream {index}/{limit} committed", flush=True)
+        for s in self.systems:
             save(self.root / s / "final_bank.json", banks[s])
         save(limit_path, limit)
         return banks
@@ -410,7 +419,7 @@ class Experiment:
     def replay(self, pool):
         plans_path = self.root / "replay_plan.json"
         plans = read(plans_path)
-        rows = {s: checkpoints(self.root / s / "stream") for s in SYSTEMS}
+        rows = {s: checkpoints(self.root / s / "stream") for s in self.systems}
         if plans is None:
             smoke = self.budget.state["estimates"]["smoke"]
             costs = [t["active_seconds"] for stream in rows.values() for r in stream for t in r["attempts"]]
@@ -419,7 +428,7 @@ class Experiment:
             available = min(self.budget.total / 3, self.budget.remaining() - self.budget.reserve()
                             - min(self.budget.total / 12, episode * len(self.plan["heldout"]) * 3))
             slots = max(0, int(available * self.cfg["api"]["concurrency"] / (episode * 1.25 * 3)))
-            n_system_tasks = len(SYSTEMS) * self.cfg["max_replay_tasks_per_memory"]
+            n_system_tasks = len(self.systems) * self.cfg["max_replay_tasks_per_memory"]
             while n > 1 and n * reps * n_system_tasks > slots:
                 n -= 1
             while reps > 1 and n * reps * n_system_tasks > slots:
@@ -436,16 +445,17 @@ class Experiment:
                 for job in jobs:
                     job["estimated_group_seconds"] = episode * 1.25 * (3 if job["random_control"] else 2)
                 plans[system] = {"eligible": all_candidates, "selected": candidates, "jobs": jobs,
+                                 "task_selection": REPLAY_TASK_SELECTION,
                                  "candidate_limit": n, "repetitions": reps}
             save(plans_path, plans)
         jobs = [(s, job, rows[s][job["stream_index"] - 1])
-                for pair in zip_longest(*(plans[s]["jobs"] for s in SYSTEMS))
-                for s, job in zip(SYSTEMS, pair) if job is not None]
+                for pair in zip_longest(*(plans[s]["jobs"] for s in self.systems))
+                for s, job in zip(self.systems, pair) if job is not None]
         self.parallel(pool, self.replay_group, jobs)
         return {
             s: [summarize_replay(c, plans[s]["jobs"], checkpoints(self.root / s / "replay" / "groups"),
                                   self.cfg["seed"]) for c in plans[s]["selected"]]
-            for s in SYSTEMS
+            for s in self.systems
         }, plans
 
     def parallel(self, pool, function, jobs):
@@ -506,7 +516,7 @@ class Experiment:
             save(path, plans)
         self.parallel(pool, self.heldout_group, [
             (s, index, task, banks[s], plans[s])
-            for index, task in enumerate(self.plan["heldout"], 1) for s in SYSTEMS
+            for index, task in enumerate(self.plan["heldout"], 1) for s in self.systems
         ])
 
     def run(self, preflight_only):

@@ -7,7 +7,7 @@ from statistics import mean
 
 from .diagnostics import failed_trials, memory_reuse, origins, parsing_summary
 from .memory import lifecycle, screen, survival
-from .replay import ARMS, co_delivered_groups, summarize_replay
+from .replay import ARMS, co_delivered_groups, persistence, summarize_replay
 from .storage import atomic_text, checkpoints, jsonl, read, save
 
 
@@ -82,6 +82,7 @@ def generate(root):
         final = read(folder / "final_bank.json")
         survived = []
         for candidate, result in zip(candidates, metrics):
+            result["persistence"] = persistence(candidate, stream, result, final)
             if final is not None and result["status"] == "preliminary_harm":
                 item = survival(candidate, final, len(stream), result["harm"])
                 item["memory_id_ever_deleted"] = any(
@@ -207,6 +208,7 @@ def generate(root):
         "budget": budget,
         "api_usage": read(root / "api_usage.json", {}), "adaptation": ADAPTATION,
         "survival": all_survival, "replay_metrics": all_metrics,
+        "frozen_evaluation": read(root / "screening_rule.json"),
     }
     save(root / "report.json", report)
     plots = figures(analysis, traces, all_metrics, all_survival, summary)
@@ -253,7 +255,9 @@ def markdown(report, plots):
         if parsing:
             lines.append(f"- ExpeL rounds with parsed operations {parsing['with_operations']}/{parsing['rounds']}. "
                          f"Empty-operation rate {percent(parsing['empty_operation_rate'])}. "
-                         f"Explicit no-op replies {parsing['explicit_noop']}.")
+                         f"Explicit no-op replies {parsing['explicit_noop']}. "
+                         f"Parse failures {parsing['parse_failures']}. "
+                         f"Effective updates {parsing['effective_update_rounds']}.")
         if row["screens_frozen"] and not row["eligible_candidates"]:
             lines.append("- No memory version met the screening criteria.")
         if heldout["plan_frozen"] and not heldout["deletion_hypothesis"]:
@@ -269,13 +273,16 @@ def markdown(report, plots):
         lines.append("")
     lines += ["## Historical replay", ""]
     if report["replay_metrics"]:
-        lines += ["| System and version | Target gain | Gain over random | Complete repetitions | Three-arm repetitions | Status |",
-                  "| --- | ---: | ---: | ---: | ---: | --- |"]
+        lines += ["| System and version | Target gain | Gain over random | Complete repetitions | Three-arm repetitions | Strict status | Exploratory labels |",
+                  "| --- | ---: | ---: | ---: | ---: | --- | --- |"]
         for result in report["replay_metrics"]:
             lines.append(f"| {result['system']} {result['memory_id']} v{result['content_version']} "
-                         f"| {signed(result['harm'])} | {signed(result['harm_adjusted'])} "
+                         f"| {signed(result['harm'])} | "
+                         f"{signed(result['harm_adjusted']) if result['specificity_status'] == 'available' else result['specificity_status']} "
                          f"| {result['paired_repetitions']}/{result['planned_repetitions']} "
-                         f"| {result['three_arm_repetitions']} | {result['status']} |")
+                         f"| {result['three_arm_repetitions']} | {result['status']} | "
+                         f"{', '.join(result['persistence']['exploratory_labels'])} |")
+        lines.extend(["", "The JSON report records repeated exposure, exact-version survival, and induction attempts and changes between positive tasks."])
     else:
         lines.append("No selected memory has replay results.")
     lines += ["", "Per-task improvements, regressions and unchanged outcomes appear in [cases.json](analysis/cases.json).",
@@ -287,7 +294,7 @@ def markdown(report, plots):
     elif not any(r["same_version_survived"] for r in report["systems"].values()):
         lines.append("This run did not observe a version that met the preliminary harm criterion and remained active in the final bank.")
     else:
-        lines.append("The recorded results include preliminary evidence of downstream harm and same-version persistence in this protocol.")
+        lines.append("The final bank retained at least one version that met the preliminary harm criterion.")
     lines += ["", *[f"- {item}" for item in report["adaptation"]], "", "## API use and time", ""]
     for role, usage in report["api_usage"].items():
         lines.append(f"- {role} · {usage['requests']} requests · {usage['total_tokens']} reported tokens "

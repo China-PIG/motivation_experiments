@@ -82,19 +82,22 @@ def learn(before, attempts, ask, sources, stage, task_index, memory_version, *, 
                 set_content(item, [trial["trial_id"]])
             bank["experiences"].append({"task": trial["task"], "items": items})
             updates.append({"update_index": bank["native_updates"], "kind": "induction",
-                            "source_trajectory_ids": [trial["trial_id"]], "environment_won": trial["success"]})
+                            "source_trajectory_ids": [trial["trial_id"]], "environment_won": trial["success"],
+                            "effective_update": bool(items)})
         return bank, events, updates
 
     def critique(successes, failure=None):
         bank["native_updates"] += 1
+        previous_rules = [(key, tuple(value)) for key, value in bank["rules"]]
         rules, next_id, changes, source_ids, operations, raw, parsing = critique_expel(
-            ask, sources, [(key, tuple(value)) for key, value in bank["rules"]],
+            ask, sources, previous_rules,
             bank["next_rule_id"], successes, failure,
         )
         bank["rules"], bank["next_rule_id"] = rules, next_id
         updates.append({
             "update_index": bank["native_updates"], "source_trajectory_ids": source_ids,
-            "kind": "comparison" if failure else "success_batch", "proposals": operations, "output": raw, "parsing": parsing,
+            "kind": "comparison" if failure else "success_batch", "proposals": operations, "output": raw,
+            "parsing": parsing, "effective_update": rules != previous_rules,
         })
         for kind, memory_id, change in changes:
             if kind == "delete":
@@ -172,6 +175,7 @@ def lifecycle(bootstrap, stream):
                     "content_hash": item["content_hash"], "memory_type": item["category"],
                     "text": item["text"], "source_trajectory_ids": event["source_trajectory_ids"],
                     "created_in_phase": event["phase"], "created_at_task": row["index"],
+                    "created_at_utc": event.get("time_utc"),
                     "created_at_version": event["bank_version"], "retrievals": [], "deliveries": [],
                     "associated_failed_task_ids": [], "modified_at_tasks": [], "deleted_at_task": None,
                     "weight_changes": [], "active": True,

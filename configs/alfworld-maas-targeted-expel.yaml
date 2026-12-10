@@ -1,0 +1,17 @@
+systems: [expel]
+# Inherits the shared MaaS, agent and replay settings from alfworld-maas-pilot.yaml.
+sampling: targeted
+seed: 42
+bootstrap_tasks: 18
+stream_tasks: 24
+heldout_tasks: 12
+wall_time_budget_hours: 12
+api:
+  thinking:
+    type: disabled
+  temperature: 0
+  seed: "off"
+  models:
+    task_agent: &deepseek_model deepseek-v4.1-flash-1017
+    experience_writer: *deepseek_model
+    reflection: *deepseek_model

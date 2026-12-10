@@ -41,8 +41,11 @@ def config_from(path):
         value = config[field]
         if type(value) is not int or value < lower or (upper is not None and value > upper):
             raise ValueError(f"{field} lies outside the supported range")
-    if config["dataset"] != "alfworld" or config["systems"] != list(SYSTEMS):
-        raise ValueError("This protocol requires ALFWorld with reasoningbank and expel")
+    systems = config["systems"]
+    if (config["dataset"] != "alfworld" or not isinstance(systems, list) or not systems
+            or any(system not in SYSTEMS for system in systems)
+            or len(set(systems)) != len(systems)):
+        raise ValueError("Use ALFWorld with one or both of reasoningbank and expel")
     if config["sampling"] not in ("uniform", "targeted"):
         raise ValueError("sampling must be uniform or targeted")
     api = config["api"]

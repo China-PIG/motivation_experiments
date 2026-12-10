@@ -153,9 +153,54 @@ cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-deepseek-phase2
 
 报告分别统计 Bootstrap 和 Stream 候选。每个达到“至少三个不同任务首次交付，至少两次首次失败”阈值的版本都可重放。来源轨迹集合与首次交付任务集合均相同的版本额外形成一个组。单条删除与整组删除分别估计。Remove-Random 必须在同次交付中找到同类别、近似长度且与目标互斥的等量块。找不到时保留 Original 和 Remove-Target，并标记随机对照不可用。整组效应不能分摊给组内单条经验。
 
-仅在准备好原运行的 MaaS 配置和预算后，给上面的命令增加 `--execute --data "$ALFWORLD_DATA" --budget-hours 12`。执行会重新验证数据和原始任务、模型、端点、环境版本及 logic 哈希，使用归档的初始观察、动作菜单、Prompt 布局和对应记忆快照。旧归档沿用原动作解析。重试执行同一命令会复用已经完成的配对和请求。效果为正、负或不确定的配对都保留。
+### 补充重放 ExpeL example-00004 v1
 
-新正式实验使用上面的 `phase2` 运行目录。新版动作解析接受编号加完整合法命令，ExpeL 写入提示要求逐行输出原生操作格式。已观察到的 DeepSeek 尖括号标签只做语法归一化，原生解析器和规则更新仍负责执行。原始回复、原生解析、归一化后的提议和明确空操作均记录在 `expel/native_updates.jsonl`。
+将原始运行目录及已完成 207 次重放的 `motivation-posthoc-seed42.tar.gz` 放在服务器的 `runs/` 下，或者修改下面两个变量指向已有位置。命令读取归档并冻结 Task 13 和 19 的实际交付快照。可传官方任务 ID 或从 1 开始的 Stream 轮次。原 Task 1 的重放结果从先前归档读取。两项晚期任务均找到同类别、近似长度的随机对照，计划共 10 个三臂配对，即最多 30 次新增任务重放。缺少匹配块时，计划记录具体原因并保留两臂。
+
+```bash
+ARCHIVE="$PWD/runs/motivation-targeted-deepseek-seed42"
+PRIOR_REPLAY="$PWD/runs/motivation-posthoc-seed42.tar.gz"
+SUPPLEMENT="$PWD/runs/expel-example-00004-supplement-seed42"
+replay_expel_late() {
+    .venv/bin/python -u replay_motivation_history.py \
+        --source "$ARCHIVE" --prior-replay "$PRIOR_REPLAY" --out "$SUPPLEMENT" \
+        --system expel --memory-id example-00004 --content-version 1 \
+        --task-id 13 --task-id 19 --replay-repetitions 5 "$@"
+}
+replay_expel_late
+```
+
+该命令可离线生成或重新汇总 `post_hoc_exploratory` 计划和报告。历史快照、初始观察、动作菜单或 Prompt 布局缺失时会报错。归档中的有效规则变更计数来自原始操作及状态。更新后的解析器在各轮原始规则上独立试跑，用于比较格式兼容性。归档中的 Task 1→13、Task 1→19 分别经历 3、4 次提炼尝试，有效规则更新均为 0，Task 13→19 也为 0。因此该补充重放可以检验晚期删除收益，跨有效原生更新的持续性还需下一轮实验验证。
+
+以下命令会调用 MaaS，使用原运行的模型、端点、生成参数、旧版动作解析器和相同文本游戏。在配置好原 MaaS 访问权限并确定预算后执行。示例分配 2 小时总预算，恢复时再次执行同一命令，已完成的配对和请求会被复用。原运行关闭请求 seed，因此重放仍存在服务端随机性。重放全程关闭经验学习。
+
+```bash
+source configs/maas.env.example
+replay_expel_late --execute --data "$ALFWORLD_DATA" --budget-hours 2
+```
+
+### 下一轮 ExpeL 独立原生实验
+
+从同一个原始归档冻结 54 个任务。新目录从空 ExpeL 记忆库完成 Bootstrap，再单独执行 ExpeL 的 Stream、重放和独立验证。配置保留原模型及各角色参数、随机种子、步数、原生重试和 12 小时预算。
+
+```bash
+EXPEL_RUN="$PWD/runs/motivation-targeted-deepseek-expel-next-seed42"
+.venv/bin/python run_motivation.py \
+    --config configs/alfworld-maas-targeted-expel.yaml \
+    --task-plan "$ARCHIVE/task_plan.json" --data "$ALFWORLD_DATA" \
+    --out "$EXPEL_RUN" --budget-hours 12 --plan-only
+cmp "$ARCHIVE/task_plan.json" "$EXPEL_RUN/task_plan.json"
+```
+
+`--plan-only` 无需 MaaS 凭据，并在首次调用 API 前保存候选阈值、重放任务选择规则和评价协议。初次正式执行与断点恢复使用同一个入口。
+
+```bash
+source configs/maas.env.example
+.venv/bin/python -u run_motivation.py --resume "$EXPEL_RUN" --data "$ALFWORLD_DATA" --budget-hours 12
+.venv/bin/python analyze_motivation.py "$EXPEL_RUN"
+```
+
+ReasoningBank 也可通过配置的 `systems: [reasoningbank]` 单独运行，任务规模沿用配置中的现有设置。与原实验相比，当前 ExpeL 写入提示增加逐行原生操作格式约束和显式 `NO_OP`，动作解析器识别可唯一匹配的带编号合法命令。此次解析修复还保留了规则正文中的冒号并限制标签归一化范围。归档重放保留历史 Prompt 和旧动作解析，新旧正式运行的差异可能同时受到提示词、动作解析与规则格式改动的影响。原始回复、原生操作、归一化后提议、空操作和有效更新状态保存在 `expel/native_updates.jsonl`，新增、编辑、权重和删除记录在 `expel/memory_events.jsonl`。
 
 `analysis/failure_diagnostics.json` 记录可重叠的观察标签，包括无效动作、重复动作、操作了不同类型的目标物体、未出现合法目标拿取动作就用尽搜索步数、全局步数耗尽及其他失败。重复和不同物体操作可能有合理用途。标签不用于判定失败由记忆引起。
 
@@ -163,11 +208,12 @@ cmp plans/alfworld-targeted-seed42.json runs/motivation-targeted-deepseek-phase2
 
 1. Bootstrap 用共享的无记忆任务轨迹分别建立两个 `M0`。ReasoningBank 提炼成功和失败轨迹并追加条目。ExpeL 收集成功示例，先做同一任务的成败对比，再做固定种子打乱的成功批次提炼。
 2. Stream 的每个任务使用更新前的快照。一次原生学习提交包含任务和重试、交付块、完整的更新后状态与原生事件。ExpeL 对成功或重试成功的任务保存示例，有成败轨迹时做比较，成功批次累积满八条后才做批次提炼。原生 `AGREE`、`REMOVE` 对应权重增减，规则仅在原生操作清退时记录删除。正文编辑产生新的内容版本。
-3. 筛选包含 Bootstrap 与 Stream 阶段的所有正文版本，包括原生编辑得到的新版本。筛选规则在运行前写入 `screening_rule.json`。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。根据任务实际结果选历史重放任务，优先包含失败任务和可取得的成功任务。
+3. 筛选包含 Bootstrap 与 Stream 阶段的所有正文版本，包括原生编辑得到的新版本。筛选规则在运行前写入 `screening_rule.json`。须在至少三个不同任务的首次尝试中实际交付，且关联至少两次首次失败。交付是可观测事实，经验遵循与因果影响仍需单独检验。按首次失败关联比例和交付次数排序，每套系统最多选两个版本。同一版本的首次交付任务未超过上限时全部纳入重放。超出时依次选最早失败、最晚失败和最早成功任务，再按时间补齐，无重复。默认上限仍为 3。重放开始前固定任务清单，已冻结的旧计划继续沿用。
 4. 历史重放独立 reset，匹配原始初始观察和动作菜单。Original 重新执行。Remove-Target 从归档 Prompt 中只减掉指定文本块。Remove-Random 从当时交付的其他块里以固定种子选相同类别、长度介于目标 0.5–2 倍的块。无匹配时保留 Original 与 Remove-Target，并将随机对照记为 `unavailable`。比较组保留相同的 Prompt 设置、其他记忆和步数。`api.seed: auto` 会请求每步配对 seed，端点明确拒绝时 preflight 切换为无 seed。定向 DeepSeek 配置使用 `api.seed: off`。接受参数本身不能证明服务端实际遵守随机种子。
 5. 每个候选先在任务内对配对重放成功差取均值，再跨任务取均值。随机校正只使用完成三臂配对的样本。至少两个不同任务上目标删除同时优于 Original 和 Remove-Random，整体危害估计 `H` 为正，且两臂目标效应、匹配三臂内目标效应及随机校正效应的 95% 配对嵌套 bootstrap 描述性区间均下界大于零、宽度至多 1.0，才标记 `preliminary_harm`。否则根据完整性和效应方向记为 `inconclusive` 或 `no_positive_evidence`。小样本须按探索性解释。
-6. 回查具备初步危害证据的版本，分别记录首次和末次交付、关联失败、之后经过的任务、提炼轮次、内容编辑、移除及最终是否保留原版本。
-7. 独立验证在冻结的最终库中同时删除仍存留且通过历史重放的版本，并重新检索。能匹配时在同一最终库构造同类型近似长度的随机删除对照。候选和干预在测试前冻结。报告全测试面板及 Original 会交付目标版本的子集。没有可删的验证版本时只评估 Original。
+6. 危害性单独报告所有完整 Original / Remove-Target 配对。特异性只基于目标删除与匹配随机删除的完整配对，并对无随机对照的任务标记 `unavailable`。各任务先取自身均值，再以相同权重计算跨任务均值。
+7. 持续性独立记录版本存留、重复交付及按时间排序的正向删除收益。完整任务配对有正向收益时报告 `positive_harm_signal`。至少两个任务时间点出现正向收益、期间实际原生提炼改变了规则或经验且目标内容版本始终存留时，增加 `persistent_harm_signal`。时间窗从较早任务的执行后开始，在较晚任务的执行前结束。解析失败、显式空操作、原生执行后未改变规则及单独插入成功示例均不算有效提炼。成功示例插入单列。最终记忆库是否仍保留相同版本单独报告。探索性标签与旧的严格判定同时保存。
+8. 独立验证在冻结的最终库中同时删除仍存留且通过历史重放的版本，并重新检索。能匹配时在同一最终库构造同类型近似长度的随机删除对照。候选和干预在测试前冻结。报告全测试面板及 Original 会交付目标版本的子集。没有可删的验证版本时只评估 Original。
 
 ## 产物
 
@@ -206,4 +252,12 @@ OPENAI_BASE_URL="$MAAS_BASE_URL" OPENAI_API_KEY="$MAAS_API_KEY" \
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
+```
+
+使用真实历史回复的回归测试需要原始运行目录。设置已有重放压缩包路径后，还会校验全部 207 次历史重放、Task 13 和 19 的冻结计划和前后源文件 SHA256。测试只读取归档，所有新测试文件都写入临时目录。
+
+```bash
+export MOTIVATION_ARCHIVE="$PWD/runs/motivation-targeted-deepseek-seed42"
+export MOTIVATION_PRIOR_REPLAY="$PWD/runs/motivation-posthoc-seed42.tar.gz"
+ALFWORLD_FROZEN_DATA="$ALFWORLD_DATA" .venv/bin/python -m unittest discover -s tests -v
 ```

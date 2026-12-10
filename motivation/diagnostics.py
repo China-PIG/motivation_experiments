@@ -22,13 +22,40 @@ def memory_reuse(versions):
     }
 
 
+def update_effects(row):
+    """Count induction attempts with an observed net rule/item change."""
+    changes = {}
+    for event in row["events"]:
+        before, after = event.get("before"), event.get("after")
+        if (before or after or {}).get("category") == "example":
+            continue
+        key = (event["native_update_index"], event["memory_id"])
+        if event["event"] in ("create", "edit", "delete"):
+            first, _ = changes.get((key, "content"), (before, before))
+            changes[key, "content"] = first, after
+        elif event["event"] == "weight_change":
+            first, _ = changes.get((key, "weight"), (event["before_weight"], None))
+            changes[key, "weight"] = first, event["after_weight"]
+    effective = {key[0] for (key, _), (before, after) in changes.items() if before != after}
+    return {
+        u["update_index"]: u.get("effective_update", u["update_index"] in effective)
+        for u in row["updates"]
+    }
+
+
 def parsing_summary(updates):
     rounds = [row for row in updates if "proposals" in row]
     parsed = sum(bool(row["proposals"]) for row in rounds)
-    noop = sum(row.get("parsing", {}).get("explicit_noop", False) for row in rounds)
+    noop = sum(not row["proposals"] and row.get("parsing", {}).get("explicit_noop", False) for row in rounds)
+    known = [row for row in rounds if "effective_update" in row]
+    effective = sum(row["effective_update"] for row in known)
     return {
         "rounds": len(rounds), "with_operations": parsed, "without_operations": len(rounds) - parsed,
         "explicit_noop": noop, "without_operations_or_explicit_noop": len(rounds) - parsed - noop,
+        "parse_failures": len(rounds) - parsed - noop,
+        "effective_update_rounds": effective if known else None,
+        "update_outcomes_known": len(known),
+        "parsed_without_effect": sum(bool(u["proposals"]) and not u["effective_update"] for u in known),
         "parse_success_rate": parsed / len(rounds) if rounds else None,
         "empty_operation_rate": (len(rounds) - parsed) / len(rounds) if rounds else None,
     }

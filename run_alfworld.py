@@ -376,20 +376,26 @@ def parse_expel_output(raw, native_parse):
     operations = []
     normalized_lines = []
     for line in raw.splitlines():
+        # Accept canonical labels and the numbered ADD wrappers present in the archive.
         match = re.fullmatch(
-            r"\s*<?(ADD|EDIT|AGREE|REMOVE)(?: +(\d+))?>?(?: +(\d+))?\s*:\s*(.*?)\s*",
+            r"\s*(?:(ADD|EDIT|AGREE|REMOVE)(?: ([1-9][0-9]*))?"
+            r"|<(ADD|EDIT|AGREE|REMOVE)(?: ([1-9][0-9]*))?>(?: ([1-9][0-9]*))?"
+            r"|<(ADD) ([1-9][0-9]*)):\s*(.*?)\s*",
             line,
         )
         if not match:
             continue
-        op, before, after, body = match.groups()
-        index = before or after
-        if op != "ADD" and (index is None or int(index) < 1 or (before and after)):
+        plain, number, wrapped, inside, outside, unclosed, unclosed_number, body = match.groups()
+        op = plain or wrapped or unclosed
+        index = number or inside or outside or unclosed_number
+        if (inside and outside) or (op != "ADD" and index is None):
             continue
-        body = re.sub(fr"</{op}>\s*$", "", body).strip()
-        normalized = f"{op}{' ' + index if op != 'ADD' else ''}: {body}"
-        normalized_lines.append(normalized)
-        operations.extend(native_parse(normalized))
+        if wrapped:
+            body = re.sub(fr"</{op}>\s*$", "", body).strip()
+        label = op if op == "ADD" else f"{op} {index}"
+        normalized_lines.append(f"{label}: {body}")
+        # Consume ExpeL's optional metadata prefix explicitly to preserve colons in body.
+        operations.extend(native_parse(f"{label}: Rule: {body}"))
     return operations, {
         "normalized_lines": normalized_lines, "native_operations": native_parse(raw),
         "explicit_noop": raw.strip() == "NO_OP", "parsed_operations": len(operations),

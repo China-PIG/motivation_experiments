@@ -466,6 +466,49 @@ class TestFullProtocol(unittest.TestCase):
             self.assertTrue(all(g["task"]["id"] in stream_tasks for g in groups))
             self.assertFalse({g["task"]["id"] for g in holdout} & stream_tasks)
 
+    def test_each_system_runs_and_resumes_without_loading_the_other(self):
+        systems = {"expel": "reasoningbank_prompts", "reasoningbank": "expel_sources"}
+        for chosen, inactive_loader in systems.items():
+            with self.subTest(system=chosen), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                data = root / "data"
+                (data / "logic").mkdir(parents=True)
+                for name in ("alfred.pddl", "alfred.twl2"):
+                    (data / "logic" / name).write_text(name)
+                train = [make_game(data, "train", TASK_GROUPS[0], str(i)) for i in range(2)]
+                unseen = [make_game(data, "valid_unseen", TASK_GROUPS[0], "heldout")]
+                cfg = config_from(DEFAULT_CONFIG)
+                cfg.update(systems=[chosen], bootstrap_tasks=1, stream_tasks=1, heldout_tasks=1,
+                           smoke_tasks=1, max_steps=1)
+                save(root / "config.json", cfg)
+                calls = []
+
+                def request(call_log=calls, **options):
+                    prompt = options["messages"][-1]["content"]
+                    call_log.append(prompt)
+                    return completion("2" if "Admissible actions" in prompt else "Open the cabinet.")
+
+                connection = ("https://mock.test/v1", "test-key", {role: "mock-model" for role in ROLES})
+                inactive = (set(systems) - {chosen}).pop()
+                with patch("motivation.protocol.MaaS", side_effect=lambda *a: MaaS(*a, client=endpoint(request))), patch(
+                    "motivation.protocol.load_environments", return_value=(FixtureDataset(train), FixtureDataset(unseen))
+                ), patch("motivation.protocol.version", return_value="fixture"), patch(
+                    f"motivation.protocol.{inactive_loader}", side_effect=AssertionError(f"Loaded {inactive}")
+                ):
+                    self.assertEqual(Experiment(root, cfg, data, Budget(root, 1), connection).run(False), "complete")
+                    completed_calls = list(calls)
+                    checkpoint = root / chosen / "stream/0001.json"
+                    committed = checkpoint.read_bytes()
+                    self.assertTrue(read(checkpoint)["attempts"][0]["success"])
+                    self.assertEqual(Experiment(root, cfg, data, Budget(root, 1), connection).run(False), "complete")
+                    self.assertEqual(calls, completed_calls)
+                    self.assertEqual(checkpoint.read_bytes(), committed)
+                self.assertEqual(set(read(root / "replay_plan.json")), {chosen})
+                self.assertEqual(set(read(root / "heldout_plan.json")), {chosen})
+                self.assertIn("evaluation_protocol", read(root / "screening_rule.json"))
+                self.assertEqual(set(generate(root)["systems"]), {chosen})
+                self.assertFalse((root / inactive).exists())
+
     def test_cli_budget_stop_writes_partial_report_without_a_request(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "run"
